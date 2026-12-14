@@ -1,6 +1,5 @@
-﻿//! Dims the PC's own monitors to their lowest brightness while a game is being streamed, and back afterwards.
-//! This uses the monitor's control channel (DDC/CI brightness), not Windows' "turn off display":
-//! Windows keeps drawing as if nothing changed, so the game and the stream are unaffected.
+﻿//! Makes the PC's own monitors go dark while a game is being streamed, through the monitor's control channel
+//! (DDC/CI), not Windows' "turn off display": Windows keeps drawing, so the game and the stream are unaffected.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -13,44 +12,66 @@ use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 
 const POWER_MODE: u8 = 0xD6; // 1 = on, 4 = off (standby)
 const BRIGHTNESS: u8 = 0x10;
+const INPUT: u8 = 0x60;
 static OFF: AtomicBool = AtomicBool::new(false);
-/// Brightness each dimmed monitor had before, by monitor order, so it can be put back.
-static DIMMED: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+/// The input each monitor was on before it was moved to an unused one, so it can be put back if it still listens.
+static INPUTS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// What a monitor can do to save power while a game is streamed.
+/// How a monitor can be made to go dark while a game is streamed.
 #[derive(PartialEq)]
-enum Saving { Off, Dim(u32), Nothing }
+enum Saving {
+    /// It has a switch-off command.
+    Off,
+    /// No switch-off command, but it can be moved to an input with nothing plugged in, where it goes to sleep. Holds its input now.
+    Input(u32),
+    Nothing,
+}
 
 unsafe fn saving(monitor: HANDLE) -> Saving {
     let (mut current, mut max) = (0u32, 0u32);
-    // The switch-off command is deliberately not used: a monitor that is switched off drops out of Windows after a
-    // while, and then there is no way left to send it the command to wake up. Dimming keeps it reachable.
-    if GetVCPFeatureAndVCPFeatureReply(monitor, BRIGHTNESS, None, &mut current, Some(&mut max)) != 0 && max > 0 {
-        return Saving::Dim(current);
+    if GetVCPFeatureAndVCPFeatureReply(monitor, POWER_MODE, None, &mut current, Some(&mut max)) != 0 && max >= 4 {
+        return Saving::Off;
+    }
+    if GetVCPFeatureAndVCPFeatureReply(monitor, INPUT, None, &mut current, Some(&mut max)) != 0 && current & 0xFF != 0 {
+        return Saving::Input(current & 0xFF);
     }
     Saving::Nothing
 }
 
+/// A monitor that has gone dark often stops listening, or drops out of Windows, so waking it by command is only
+/// an attempt: the owner may have to press the monitor's own power or input button. The player is told so.
 fn apply(off: bool) {
-    let mut dimmed = DIMMED.lock().unwrap();
-    let mut index = 0usize;
+    let mut inputs = INPUTS.lock().unwrap();
     each_monitor(|monitor, _| unsafe {
-        let i = index;
-        index += 1;
         if off {
             match saving(monitor) {
-                Saving::Off => {}
-                Saving::Dim(before) => {
-                    if !dimmed.iter().any(|d| d.0 == i) { dimmed.push((i, before)); }
-                    SetVCPFeature(monitor, BRIGHTNESS, 0);
+                Saving::Off => { SetVCPFeature(monitor, POWER_MODE, 4); }
+                Saving::Input(before) => {
+                    for other in [0x11u32, 0x12, 0x05, 0x06, 0x10] {
+                        if other == before { continue; }
+                        SetVCPFeature(monitor, INPUT, other);
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        let (mut now, mut max) = (0u32, 0u32);
+                        let read = GetVCPFeatureAndVCPFeatureReply(monitor, INPUT, None, &mut now, Some(&mut max)) != 0;
+                        if !read || now & 0xFF != before {
+                            inputs.push(before);
+                            break;
+                        }
+                    }
                 }
                 Saving::Nothing => {}
             }
-        } else if let Some(d) = dimmed.iter().find(|d| d.0 == i) {
-            SetVCPFeature(monitor, BRIGHTNESS, d.1);
+        } else {
+            SetVCPFeature(monitor, POWER_MODE, 1);
+            if let Some(&before) = inputs.first() {
+                let (mut now, mut max) = (0u32, 0u32);
+                if GetVCPFeatureAndVCPFeatureReply(monitor, INPUT, None, &mut now, Some(&mut max)) != 0 && now & 0xFF != before && saving(monitor) != Saving::Off {
+                    SetVCPFeature(monitor, INPUT, before);
+                }
+            }
         }
     });
-    if !off { dimmed.clear(); }
+    if !off { inputs.clear(); }
 }
 
 unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
@@ -132,8 +153,8 @@ pub fn report() -> Vec<(String, &'static str, String)> {
         }
         let _ = ok;
         let what = match saving(monitor) {
-            Saving::Off => "is switched off while streaming",
-            Saving::Dim(_) => "is dimmed to its lowest brightness while streaming, if it accepts that",
+            Saving::Off => "is switched off while streaming (wake it with its power button if it stays dark)",
+            Saving::Input(_) => "is put to sleep on an unused input while streaming (wake it with its input button)",
             Saving::Nothing => "does not answer power or brightness commands (it stays on)",
         };
         out.push((name, what, detail));
