@@ -65,7 +65,7 @@ function watchForPicture() {
 function noPicture() {
   if (!playing || gotPicture) return;
   if (wt && !decoderErrors) {
-    console.warn('no picture over UDP: going back to the WebSocket');
+    report('no picture for 4 s over UDP: going back to the WebSocket');
     udpBlocked = true;
     closeUdp();
     wakeStream();
@@ -78,7 +78,7 @@ function noPicture() {
 async function tryNextCodec() {
   if (!playing) return;
   if (!streamCfg) { pictureTimer = setTimeout(noPicture, 4000); return; }
-  console.warn('no picture with', streamCfg.codec, ': trying another video format');
+  report(`no picture with ${streamCfg.codec}: trying another video format`);
   badCodecs.add(streamCfg.codec);
   localStorage.setItem('pfoBadCodecs', JSON.stringify([...badCodecs]));
   if (badCodecs.size >= 3) {
@@ -115,6 +115,7 @@ function connect() {
 }
 
 // The link dropped (sleep, network change, server restart). Reconnect, and go straight back into the game being played.
+let lostWhy = '';
 function connectionLost() {
   const dead = ws;
   ws = null;
@@ -128,6 +129,12 @@ function connectionLost() {
 }
 
 function send(data) { if (ws && ws.readyState === 1) ws.send(data); }
+
+// Tells the PC's log what went wrong here, so a problem can be understood without seeing this screen.
+function report(msg) {
+  console.warn(msg);
+  send(JSON.stringify({ t: 'log', m: String(msg).slice(0, 200) }));
+}
 
 // ------------------------------------------------------------------ UDP fast path
 // Video, sound and mouse movement travel over UDP (WebTransport) when the browser and the certificate allow it.
@@ -239,7 +246,7 @@ let lastIdrAsk = 0;
 function askKeyframe() {
   waitingKey = true;
   const now = performance.now();
-  if (now - lastIdrAsk < 250) return;
+  if (now - lastIdrAsk < 1000) return;         // a full frame is big: never ask for them in quick succession
   lastIdrAsk = now;
   send('{"t":"idr"}');
 }
@@ -248,7 +255,7 @@ function askKeyframe() {
 let unansweredPing = 0, rejoin = false;
 setInterval(() => {
   const now = performance.now();
-  if (ws && ws.readyState === 1 && unansweredPing && now - unansweredPing > 5000) { connectionLost(); return; }
+  if (ws && ws.readyState === 1 && unansweredPing && now - unansweredPing > 10000) { lostWhy = 'no reply from the PC for 10 s'; connectionLost(); return; }
   if (!unansweredPing) unansweredPing = now;
   send(JSON.stringify({ t: 'ping', c: now }));
 }, 1000);
@@ -258,6 +265,7 @@ function onText(m) {
     renderGames(m.list);
     if (rejoin && playing) {                    // reconnected mid-game: pick the stream back up
       rejoin = false;
+      report(`reconnected after: ${lostWhy || 'the connection closed'}`); lostWhy = '';
       showToast(`Reconnecting to ${playing.name}…`);
       streamSettings().then(cfg => send(JSON.stringify({ t: 'play', id: playing.id, ...cfg })));
     }
@@ -281,6 +289,34 @@ function onText(m) {
     if (rtt <= bestRtt) { bestRtt = rtt; clockOffset = m.h - (m.c + rtt / 2); }
   } else if (m.t === 'stat') {
     st.host = m;
+    checkStream(m);
+  }
+}
+
+// Once a second the PC says how many frames it sent. If it is sending and nothing arrives here, or frames arrive
+// and no picture comes out, the stream is frozen: fix it without waiting for the player to notice.
+let rxVideo = 0, shownVideo = 0, silent = 0, blind = 0;
+function checkStream(m) {
+  if (!playing || !streamCfg || !gotPicture || document.hidden) { rxVideo = 0; shownVideo = 0; silent = 0; blind = 0; return; }
+  silent = m.fps >= 5 && rxVideo === 0 ? silent + 1 : 0;
+  blind = m.fps >= 5 && rxVideo > 0 && shownVideo === 0 ? blind + 1 : 0;
+  rxVideo = 0; shownVideo = 0;
+  if (silent >= 3) {
+    silent = 0;
+    if (wt) {
+      report('the PC is sending but nothing arrives over UDP: going back to the WebSocket');
+      udpBlocked = true;
+      closeUdp();
+      wakeStream();
+    } else {
+      report('the PC is sending but nothing arrives: reconnecting');
+      lostWhy = 'no video arriving';
+      connectionLost();
+    }
+  } else if (blind >= 3) {
+    blind = 0;
+    report('video arrives but no picture is shown: restarting the decoder');
+    configureDecoder();
   }
 }
 
@@ -297,6 +333,7 @@ async function configureDecoder() {
     output: onFrame,
     error: e => {
       console.error('decoder error', e);
+      report(`decoder error (${cfg.codec}): ${e && e.message}`);
       if (decoder === d && !gotPicture && ++decoderErrors >= 3) { clearTimeout(pictureTimer); tryNextCodec(); return; }
       if (decoder === d) setTimeout(() => { if (decoder === d) configureDecoder(); }, 200);
     },
@@ -335,6 +372,7 @@ function onBinary(buf) {
   switch (dv.getUint8(0)) {
     case 1: {
       const seq = dv.getUint32(4, true);
+      rxVideo++;
       ack.setUint32(1, seq, true);
       sendFast(ack.buffer);
       if (!decoder || decoder.state !== 'configured') return;
@@ -423,7 +461,7 @@ function onFrame(frame) {
   if (hdrWriter) hdrWriter.write(frame).catch(() => frame.close());   // the video element takes the frame over
   else ctx2d.drawImage(frame, 0, 0);
   if (toast.style.display !== 'none') showToast('');
-  gotPicture = true; decoderErrors = 0;
+  gotPicture = true; decoderErrors = 0; shownVideo++;
   const m = pending.get(ts);
   if (!hdrWriter) frame.close();
   if (m) {

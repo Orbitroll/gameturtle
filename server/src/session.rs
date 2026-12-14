@@ -523,6 +523,10 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
                 match v["t"].as_str().unwrap_or("") {
                     "ping" => send_json(&out, json!({"t": "pong", "c": v["c"], "h": now_ms()})),
                     "games" => send_json(&out, games_json(&app)),
+                    "log" => {
+                        let text: String = v["m"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
+                        println!("[{}]   browser: {text}", crate::clock());
+                    }
                     "idr" => {
                         let flow = shared.flow.lock().unwrap().clone();
                         flow.lock().unwrap().need_key = true;
