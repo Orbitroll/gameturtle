@@ -1,6 +1,6 @@
-﻿//! Switches the PC's own monitors off while a game is being streamed, and back on afterwards.
-//! This uses the monitor's control channel (DDC/CI power mode), not Windows' "turn off display":
-//! Windows keeps drawing as if the screens were on, so the game and the stream are unaffected.
+﻿//! Dims the PC's own monitors to their lowest brightness while a game is being streamed, and back afterwards.
+//! This uses the monitor's control channel (DDC/CI brightness), not Windows' "turn off display":
+//! Windows keeps drawing as if nothing changed, so the game and the stream are unaffected.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -23,9 +23,8 @@ enum Saving { Off, Dim(u32), Nothing }
 
 unsafe fn saving(monitor: HANDLE) -> Saving {
     let (mut current, mut max) = (0u32, 0u32);
-    if GetVCPFeatureAndVCPFeatureReply(monitor, POWER_MODE, None, &mut current, Some(&mut max)) != 0 && max >= 4 {
-        return Saving::Off;
-    }
+    // The switch-off command is deliberately not used: a monitor that is switched off drops out of Windows after a
+    // while, and then there is no way left to send it the command to wake up. Dimming keeps it reachable.
     if GetVCPFeatureAndVCPFeatureReply(monitor, BRIGHTNESS, None, &mut current, Some(&mut max)) != 0 && max > 0 {
         return Saving::Dim(current);
     }
@@ -40,7 +39,7 @@ fn apply(off: bool) {
         index += 1;
         if off {
             match saving(monitor) {
-                Saving::Off => { SetVCPFeature(monitor, POWER_MODE, 4); }
+                Saving::Off => {}
                 Saving::Dim(before) => {
                     if !dimmed.iter().any(|d| d.0 == i) { dimmed.push((i, before)); }
                     SetVCPFeature(monitor, BRIGHTNESS, 0);
@@ -49,8 +48,6 @@ fn apply(off: bool) {
             }
         } else if let Some(d) = dimmed.iter().find(|d| d.0 == i) {
             SetVCPFeature(monitor, BRIGHTNESS, d.1);
-        } else {
-            SetVCPFeature(monitor, POWER_MODE, 1);
         }
     });
     if !off { dimmed.clear(); }
@@ -136,7 +133,7 @@ pub fn report() -> Vec<(String, &'static str, String)> {
         let _ = ok;
         let what = match saving(monitor) {
             Saving::Off => "is switched off while streaming",
-            Saving::Dim(_) => "does not accept the switch-off command (it stays on; dimming is attempted instead)",
+            Saving::Dim(_) => "is dimmed to its lowest brightness while streaming, if it accepts that",
             Saving::Nothing => "does not answer power or brightness commands (it stays on)",
         };
         out.push((name, what, detail));
