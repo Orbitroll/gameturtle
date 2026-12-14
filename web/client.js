@@ -1,0 +1,725 @@
+'use strict';
+// Browser client: game library, then the chosen game's video (hardware decode via WebCodecs straight to a canvas),
+// its sound, and raw mouse + keyboard back to the PC.
+
+const $ = id => document.getElementById(id);
+const stage = $('stage'), screenEl = $('screen'), cursorEl = $('cursor'), hud = $('hud'), toast = $('toast');
+const library = $('library'), gamesEl = $('games'), statusEl = $('status');
+const pause = $('pause'), settingsPanel = $('settings');
+const ctx2d = screenEl.getContext('2d', { alpha: false, desynchronized: true });
+const cursorCtx = cursorEl.getContext('2d');
+
+const CODECS = { h264: 'avc1.640034', hevc: 'hvc1.1.6.L153.B0', av1: 'av01.0.13M.08' };
+const CODECS_HDR = { hevc: 'hvc1.2.4.L153.B0', av1: 'av01.0.13M.10' };   // 10-bit, for true HDR
+const hdrScreen = $('hdrScreen');
+let hdrWriter = null;
+
+const settings = Object.assign({ codec: 'auto', fps: 60, bitrate: 20000, adaptive: true, stats: false, volume: 100, hdr: true, screensOff: true },
+  JSON.parse(localStorage.getItem('pfo') || '{}'));
+
+let ws = null, decoder = null, streamCfg = null, waitingKey = true, failedConnects = 0;
+let captured = false;
+let playing = null;                            // { id, name } once a game was chosen
+let audioCtx = null, audioNode = null, audioRate = 48000;
+let clockOffset = 0, bestRtt = Infinity, rtt = 0;
+const pending = new Map();                     // frame timestamp -> { recv, cap, enc }
+const view = { left: 0, top: 0, scale: 1 };
+const cur = { x: 0, y: 0, hx: 0, hy: 0, visible: false, has: false };
+const st = { frames: 0, decodeSum: 0, totalSum: 0, encSum: 0, host: null, repaired: 0, lost: 0 };
+let lastSeq = -1;
+
+function setStatus(text, err) { statusEl.textContent = text; statusEl.className = err ? 'status err' : 'status'; }
+function showToast(text) { toast.textContent = text || ''; toast.style.display = text ? 'block' : 'none'; }
+
+// ------------------------------------------------------------------ connection
+
+// True HDR needs an HDR screen here, and a way to show HDR video frames (a <video> fed directly with decoded frames).
+function wantHdr() {
+  return settings.hdr && 'MediaStreamTrackGenerator' in window && matchMedia('(dynamic-range: high)').matches;
+}
+
+async function pickCodec() {
+  if (settings.codec !== 'auto' && !badCodecs.has(settings.codec)) return settings.codec;
+  const table = wantHdr() ? CODECS_HDR : CODECS;
+  for (const id of ['av1', 'hevc', 'h264']) {
+    if (!table[id] || badCodecs.has(id)) continue;
+    try {
+      const r = await VideoDecoder.isConfigSupported({ codec: table[id], hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+      if (r.supported) return id;
+    } catch { /* try the next one */ }
+  }
+  return ['h264', 'hevc', 'av1'].find(id => !badCodecs.has(id)) || 'h264';
+}
+
+// ------------------------------------------------------------------ no picture: recover without the player's help
+// If no picture shows within a few seconds, first drop the UDP fast path, then try the next video format.
+const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadCodecs') || '[]'));   // formats this device failed to show
+let pictureTimer = 0, gotPicture = false, udpBlocked = false, decoderErrors = 0;
+
+function watchForPicture() {
+  clearTimeout(pictureTimer);
+  gotPicture = false;
+  pictureTimer = setTimeout(noPicture, 4000);
+}
+
+function noPicture() {
+  if (!playing || gotPicture) return;
+  if (wt && !decoderErrors) {
+    console.warn('no picture over UDP: going back to the WebSocket');
+    udpBlocked = true;
+    closeUdp();
+    wakeStream();
+    pictureTimer = setTimeout(noPicture, 4000);
+    return;
+  }
+  tryNextCodec();
+}
+
+async function tryNextCodec() {
+  if (!playing) return;
+  if (!streamCfg) { pictureTimer = setTimeout(noPicture, 4000); return; }
+  console.warn('no picture with', streamCfg.codec, ': trying another video format');
+  badCodecs.add(streamCfg.codec);
+  localStorage.setItem('pfoBadCodecs', JSON.stringify([...badCodecs]));
+  if (badCodecs.size >= 3) {
+    badCodecs.clear();
+    localStorage.removeItem('pfoBadCodecs');
+    leaveGame();
+    setStatus('This browser could not show the picture. Try Chrome or Edge.', true);
+    return;
+  }
+  decoderErrors = 0;
+  streamCfg = null;
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  send(JSON.stringify({ t: 'play', id: playing.id, ...(await streamSettings()) }));
+  pictureTimer = setTimeout(noPicture, 8000);
+}
+
+async function streamSettings() {
+  return { codec: await pickCodec(), fps: settings.fps, bitrate: settings.bitrate, adaptive: settings.adaptive, hdr: wantHdr(), screensOff: settings.screensOff };
+}
+
+function connect() {
+  if (!('VideoDecoder' in window)) {
+    setStatus(window.isSecureContext ? 'This browser cannot decode the stream. Use a current Chrome, Edge, Firefox or Safari.'
+      : 'The page must be opened over https.', true);
+    return;
+  }
+  setStatus('Connecting…');
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  const socket = ws;
+  ws.onopen = () => { failedConnects = 0; bestRtt = Infinity; unansweredPing = 0; };
+  ws.onmessage = e => (typeof e.data === 'string' ? onText(JSON.parse(e.data)) : onBinary(e.data));
+  ws.onclose = () => { if (ws === socket) connectionLost(); };
+}
+
+// The link dropped (sleep, network change, server restart). Reconnect, and go straight back into the game being played.
+function connectionLost() {
+  const dead = ws;
+  ws = null;
+  closeUdp();
+  if (dead) { dead.onclose = null; dead.onmessage = null; try { dead.close(); } catch { /* already gone */ } }
+  if (document.pointerLockElement) document.exitPointerLock();
+  if (++failedConnects >= 4) { location.reload(); return; }   // session probably expired: back to sign-in
+  if (playing) { rejoin = true; showToast('Connection lost. Reconnecting…'); }
+  else { gamesEl.replaceChildren(); setStatus('Connection lost. Reconnecting…', true); }
+  setTimeout(connect, 1200);
+}
+
+function send(data) { if (ws && ws.readyState === 1) ws.send(data); }
+
+// ------------------------------------------------------------------ UDP fast path
+// Video, sound and mouse movement travel over UDP (WebTransport) when the browser and the certificate allow it.
+// A lost packet is then repaired or skipped instead of stalling everything behind it. The WebSocket is the fallback.
+
+let wt = null, wtOut = null;
+const CHUNK = 1000, GROUP = 8;
+const partial = new Map();                     // message id -> pieces received so far
+let newestId = 0;
+
+async function openUdp(token) {
+  if (!('WebTransport' in window) || location.protocol !== 'https:') return;
+  closeUdp();
+  let t;
+  try {
+    t = new WebTransport(`https://${location.host}/wt`);
+    await t.ready;
+    const hello = await t.createBidirectionalStream();
+    const writer = hello.writable.getWriter();
+    await writer.write(new TextEncoder().encode(token));
+    const { value } = await hello.readable.getReader().read();
+    if (!value || value[0] !== 111) throw new Error('refused');   // "ok"
+  } catch (e) {
+    console.info('UDP fast path unavailable, using the WebSocket', e);
+    try { t && t.close(); } catch { /* never opened */ }
+    return;
+  }
+  wt = t;
+  wtOut = t.datagrams.writable.getWriter();
+  t.datagrams.incomingHighWaterMark = 2048;
+  partial.clear();
+  t.closed.catch(() => {}).finally(() => { if (wt === t) { wt = null; wtOut = null; wakeStream(); } });
+  const reader = t.datagrams.readable.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      onDatagram(value);
+    }
+  } catch { /* closed */ }
+}
+
+function closeUdp() {
+  const t = wt;
+  wt = null; wtOut = null;
+  if (t) { try { t.close(); } catch { /* already closed */ } }
+}
+
+// Small, frequent messages (mouse movement, frame acknowledgements): UDP when up, else the WebSocket.
+function sendFast(buffer) {
+  if (wtOut) wtOut.write(new Uint8Array(buffer.slice(0))).catch(() => {});
+  else send(buffer);
+}
+
+function onDatagram(d) {
+  const kind = d[0];
+  if (kind === 0) { onBinary(d.buffer.slice(d.byteOffset + 1, d.byteOffset + d.byteLength)); return; }
+  if (d.byteLength < 13) return;
+  const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  const id = dv.getUint32(1, true), index = dv.getUint16(5, true), count = dv.getUint16(7, true), len = dv.getUint32(9, true);
+  let m = partial.get(id);
+  if (!m) {
+    if (id + 64 < newestId) return;                              // far too late to matter
+    m = { count, len, chunks: new Array(count), got: 0, parity: new Map() };
+    partial.set(id, m);
+    if (id > newestId) newestId = id;
+    if (partial.size > 96) for (const k of partial.keys()) { if (k + 64 < newestId) partial.delete(k); }
+  }
+  const body = d.subarray(13);
+  if (kind === 1) {
+    if (index >= m.count || m.chunks[index]) return;
+    m.chunks[index] = body;
+    m.got++;
+  } else if (kind === 2) {
+    m.parity.set(index, body);
+  } else return;
+  if (m.got < m.count) repair(m, kind === 1 ? Math.floor(index / GROUP) : index);
+  if (m.got === m.count) {
+    partial.delete(id);
+    const whole = new Uint8Array(m.len);
+    for (let i = 0; i < m.count; i++) whole.set(m.chunks[i].subarray(0, Math.min(CHUNK, m.len - i * CHUNK)), i * CHUNK);
+    onBinary(whole.buffer);
+  }
+}
+
+// One repair packet per group is the XOR of that group's packets: it rebuilds any single missing one.
+function repair(m, group) {
+  const parity = m.parity.get(group);
+  if (!parity) return;
+  const first = group * GROUP, last = Math.min(first + GROUP, m.count);
+  let missing = -1;
+  for (let i = first; i < last; i++) {
+    if (!m.chunks[i]) { if (missing >= 0) return; missing = i; }
+  }
+  if (missing < 0) return;
+  const out = new Uint8Array(CHUNK);
+  out.set(parity.subarray(0, CHUNK));
+  for (let i = first; i < last; i++) {
+    if (i === missing) continue;
+    const c = m.chunks[i];
+    for (let j = 0; j < c.length; j++) out[j] ^= c[j];
+  }
+  m.chunks[missing] = out;
+  m.got++;
+  st.repaired++;
+}
+
+let lastIdrAsk = 0;
+function askKeyframe() {
+  waitingKey = true;
+  const now = performance.now();
+  if (now - lastIdrAsk < 250) return;
+  lastIdrAsk = now;
+  send('{"t":"idr"}');
+}
+
+// Once a second: measure the round trip, and notice a connection that died without saying so.
+let unansweredPing = 0, rejoin = false;
+setInterval(() => {
+  const now = performance.now();
+  if (ws && ws.readyState === 1 && unansweredPing && now - unansweredPing > 5000) { connectionLost(); return; }
+  if (!unansweredPing) unansweredPing = now;
+  send(JSON.stringify({ t: 'ping', c: now }));
+}, 1000);
+
+function onText(m) {
+  if (m.t === 'games') {
+    renderGames(m.list);
+    if (rejoin && playing) {                    // reconnected mid-game: pick the stream back up
+      rejoin = false;
+      showToast(`Reconnecting to ${playing.name}…`);
+      streamSettings().then(cfg => send(JSON.stringify({ t: 'play', id: playing.id, ...cfg })));
+    }
+  } else if (m.t === 'udp') {
+    if (!udpBlocked) openUdp(m.token);
+  } else if (m.t === 'state') {
+    if (m.s === 'starting') showToast(`Starting ${m.name}…`);
+    else if (m.s === 'playing') showToast(`Connecting to ${m.name}…`);
+    else if (m.s === 'error') { leaveGame(); setStatus(m.msg, true); }
+  } else if (m.t === 'ended') {
+    const name = playing ? playing.name : 'The game';
+    leaveGame();
+    setStatus(`${name} was closed.`);
+  } else if (m.t === 'cfg') {
+    streamCfg = m;
+    watchForPicture();
+    configureDecoder();
+  } else if (m.t === 'pong') {
+    unansweredPing = 0;
+    rtt = performance.now() - m.c;
+    if (rtt <= bestRtt) { bestRtt = rtt; clockOffset = m.h - (m.c + rtt / 2); }
+  } else if (m.t === 'stat') {
+    st.host = m;
+  }
+}
+
+// ------------------------------------------------------------------ video
+
+async function configureDecoder() {
+  const cfg = streamCfg;
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  pending.clear();
+  held.clear();
+  waitingKey = true;
+  lastSeq = -1;
+  const d = new VideoDecoder({
+    output: onFrame,
+    error: e => {
+      console.error('decoder error', e);
+      if (decoder === d && !gotPicture && ++decoderErrors >= 3) { clearTimeout(pictureTimer); tryNextCodec(); return; }
+      if (decoder === d) setTimeout(() => { if (decoder === d) configureDecoder(); }, 200);
+    },
+  });
+  decoder = d;
+  const base = { codec: (cfg.hdr && CODECS_HDR[cfg.codec]) || CODECS[cfg.codec], optimizeForLatency: true };
+  setHdrOutput(!!cfg.hdr);
+  let conf = { ...base, hardwareAcceleration: 'prefer-hardware' };
+  try { if (!(await VideoDecoder.isConfigSupported(conf)).supported) conf = base; } catch { conf = base; }
+  if (decoder !== d) return;
+  d.configure(conf);
+  if (screenEl.width !== cfg.width || screenEl.height !== cfg.height) { screenEl.width = cfg.width; screenEl.height = cfg.height; }
+  layout();
+  send('{"t":"idr"}');
+}
+
+const ack = new DataView(new ArrayBuffer(5));
+ack.setUint8(0, 5);
+
+const held = new Map();                        // frames waiting for the full frame they build on
+function hold(seq, buf) {
+  held.set(seq, buf);
+  if (held.size > 180) held.delete(held.keys().next().value);
+}
+
+function decodeFrame(dv, buf, key) {
+  const cap = dv.getFloat64(8, true);
+  const ts = Math.round(cap * 1000);
+  pending.set(ts, { recv: performance.now(), cap, enc: dv.getUint16(2, true) / 10 });
+  if (pending.size > 240) pending.delete(pending.keys().next().value);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: new Uint8Array(buf, 16) }));
+}
+
+function onBinary(buf) {
+  const dv = new DataView(buf);
+  switch (dv.getUint8(0)) {
+    case 1: {
+      const seq = dv.getUint32(4, true);
+      ack.setUint32(1, seq, true);
+      sendFast(ack.buffer);
+      if (!decoder || decoder.state !== 'configured') return;
+      const key = (dv.getUint8(1) & 1) !== 0;
+      if (key) {
+        // Full frames come over the reliable WebSocket; frames that follow them may have arrived first over UDP.
+        if (lastSeq >= 0 && seq <= lastSeq) return;
+        waitingKey = false;
+        lastSeq = seq;
+        decodeFrame(dv, buf, true);
+        for (const k of [...held.keys()]) if (k <= seq) held.delete(k);
+        while (held.has(lastSeq + 1)) {
+          const next = held.get(lastSeq + 1);
+          held.delete(lastSeq + 1);
+          lastSeq++;
+          decodeFrame(new DataView(next), next, false);
+        }
+        return;
+      }
+      if (waitingKey) { hold(seq, buf); return; }
+      if (seq <= lastSeq) return;                                // a late copy of something already shown
+      if (seq !== lastSeq + 1) {                                 // a frame was lost beyond repair: need a fresh full frame
+        st.lost++;
+        hold(seq, buf);
+        askKeyframe();
+        return;
+      }
+      if (decoder.decodeQueueSize > 4) {           // decoder cannot keep up: skip ahead to a fresh keyframe
+        askKeyframe();
+        return;
+      }
+      lastSeq = seq;
+      decodeFrame(dv, buf, false);
+      break;
+    }
+    case 2: {
+      audioRate = dv.getUint32(4, true);
+      if (audioNode && audioCtx.sampleRate === audioRate) {
+        const pcm = new Int16Array(buf.slice(8));
+        audioNode.port.postMessage(pcm, [pcm.buffer]);
+      }
+      break;
+    }
+    case 3:
+      cur.visible = dv.getUint8(1) !== 0;
+      cur.x = dv.getInt16(2, true);
+      cur.y = dv.getInt16(4, true);
+      placeCursor();
+      break;
+    case 4: {
+      const w = dv.getUint16(2, true), h = dv.getUint16(4, true);
+      cur.hx = dv.getUint16(6, true);
+      cur.hy = dv.getUint16(8, true);
+      cursorEl.width = w;
+      cursorEl.height = h;
+      cursorCtx.putImageData(new ImageData(new Uint8ClampedArray(buf.slice(12)), w, h), 0, 0);
+      cur.has = true;
+      placeCursor();
+      break;
+    }
+  }
+}
+
+// HDR frames cannot be drawn on a normal canvas without losing their range, so they go to a <video> element instead.
+function setHdrOutput(on) {
+  if (on === !!hdrWriter) return;
+  if (hdrWriter) { hdrWriter.close().catch(() => {}); hdrWriter = null; hdrScreen.srcObject = null; }
+  if (on) {
+    const track = new MediaStreamTrackGenerator({ kind: 'video' });
+    hdrWriter = track.writable.getWriter();
+    hdrScreen.srcObject = new MediaStream([track]);
+    hdrScreen.play().catch(() => {});
+  }
+  hdrScreen.style.display = on ? 'block' : 'none';
+  screenEl.style.display = on ? 'none' : 'block';
+}
+
+function onFrame(frame) {
+  const now = performance.now();
+  if (screenEl.width !== frame.displayWidth || screenEl.height !== frame.displayHeight) {
+    screenEl.width = frame.displayWidth;
+    screenEl.height = frame.displayHeight;
+    layout();
+  }
+  const ts = frame.timestamp;
+  if (hdrWriter) hdrWriter.write(frame).catch(() => frame.close());   // the video element takes the frame over
+  else ctx2d.drawImage(frame, 0, 0);
+  if (toast.style.display !== 'none') showToast('');
+  gotPicture = true; decoderErrors = 0;
+  const m = pending.get(ts);
+  if (!hdrWriter) frame.close();
+  if (m) {
+    pending.delete(ts);
+    st.frames++;
+    st.decodeSum += now - m.recv;
+    st.totalSum += now + clockOffset - m.cap;
+    st.encSum += m.enc;
+  }
+}
+
+// Fit the picture into the window, keeping its shape.
+function layout() {
+  const W = stage.clientWidth, H = stage.clientHeight, w = screenEl.width, h = screenEl.height;
+  view.scale = Math.min(W / w, H / h);
+  view.left = (W - w * view.scale) / 2;
+  view.top = (H - h * view.scale) / 2;
+  screenEl.style.transform = `translate(${view.left}px,${view.top}px) scale(${view.scale})`;
+  hdrScreen.style.width = w + 'px';
+  hdrScreen.style.height = h + 'px';
+  hdrScreen.style.transform = screenEl.style.transform;
+  placeCursor();
+}
+addEventListener('resize', layout);
+
+// The host mouse pointer is drawn here in the browser instead of inside the video, so it never waits for a video frame.
+function placeCursor() {
+  if (!cur.visible || !cur.has) { cursorEl.style.display = 'none'; return; }
+  cursorEl.style.display = 'block';
+  cursorEl.style.transform =
+    `translate(${view.left + (cur.x - cur.hx) * view.scale}px,${view.top + (cur.y - cur.hy) * view.scale}px) scale(${view.scale})`;
+}
+
+// ------------------------------------------------------------------ audio
+
+let audioGain = null;
+function applyVolume() {
+  $('volumeText').textContent = settings.volume + '%';
+  if (audioGain) audioGain.gain.value = settings.volume / 100;
+}
+
+async function startAudio() {
+  if (audioCtx && audioCtx.sampleRate === audioRate) { await audioCtx.resume(); return; }
+  if (audioCtx) audioCtx.close();
+  audioNode = null;
+  audioCtx = new AudioContext({ sampleRate: audioRate, latencyHint: 'interactive' });
+  await audioCtx.audioWorklet.addModule('/pcm-worklet.js');
+  audioNode = new AudioWorkletNode(audioCtx, 'pcm-player', { numberOfInputs: 0, outputChannelCount: [2] });
+  audioGain = audioCtx.createGain();
+  audioGain.gain.value = settings.volume / 100;
+  audioNode.connect(audioGain).connect(audioCtx.destination);
+}
+
+// ------------------------------------------------------------------ input
+
+// KeyboardEvent.code -> PC scancode (0xE0xx = extended key). Physical keys, so the PC's own keyboard layout applies.
+const SC = {
+  Escape: 0x01, Digit1: 0x02, Digit2: 0x03, Digit3: 0x04, Digit4: 0x05, Digit5: 0x06, Digit6: 0x07, Digit7: 0x08, Digit8: 0x09,
+  Digit9: 0x0A, Digit0: 0x0B, Minus: 0x0C, Equal: 0x0D, Backspace: 0x0E, Tab: 0x0F, KeyQ: 0x10, KeyW: 0x11, KeyE: 0x12, KeyR: 0x13,
+  KeyT: 0x14, KeyY: 0x15, KeyU: 0x16, KeyI: 0x17, KeyO: 0x18, KeyP: 0x19, BracketLeft: 0x1A, BracketRight: 0x1B, Enter: 0x1C,
+  ControlLeft: 0x1D, KeyA: 0x1E, KeyS: 0x1F, KeyD: 0x20, KeyF: 0x21, KeyG: 0x22, KeyH: 0x23, KeyJ: 0x24, KeyK: 0x25, KeyL: 0x26,
+  Semicolon: 0x27, Quote: 0x28, Backquote: 0x29, ShiftLeft: 0x2A, Backslash: 0x2B, KeyZ: 0x2C, KeyX: 0x2D, KeyC: 0x2E, KeyV: 0x2F,
+  KeyB: 0x30, KeyN: 0x31, KeyM: 0x32, Comma: 0x33, Period: 0x34, Slash: 0x35, ShiftRight: 0x36, NumpadMultiply: 0x37, AltLeft: 0x38,
+  Space: 0x39, CapsLock: 0x3A, F1: 0x3B, F2: 0x3C, F3: 0x3D, F4: 0x3E, F5: 0x3F, F6: 0x40, F7: 0x41, F8: 0x42, F9: 0x43, F10: 0x44,
+  Pause: 0x45, ScrollLock: 0x46, Numpad7: 0x47, Numpad8: 0x48, Numpad9: 0x49, NumpadSubtract: 0x4A, Numpad4: 0x4B, Numpad5: 0x4C,
+  Numpad6: 0x4D, NumpadAdd: 0x4E, Numpad1: 0x4F, Numpad2: 0x50, Numpad3: 0x51, Numpad0: 0x52, NumpadDecimal: 0x53,
+  IntlBackslash: 0x56, F11: 0x57, F12: 0x58,
+  NumpadEnter: 0xE01C, ControlRight: 0xE01D, NumpadDivide: 0xE035, PrintScreen: 0xE037, AltRight: 0xE038, NumLock: 0xE045,
+  Home: 0xE047, ArrowUp: 0xE048, PageUp: 0xE049, ArrowLeft: 0xE04B, ArrowRight: 0xE04D, End: 0xE04F, ArrowDown: 0xE050,
+  PageDown: 0xE051, Insert: 0xE052, Delete: 0xE053, MetaLeft: 0xE05B, MetaRight: 0xE05C, ContextMenu: 0xE05D,
+};
+
+const keyMsg = new DataView(new ArrayBuffer(4));
+keyMsg.setUint8(0, 4);
+function sendKey(code, down) {
+  const sc = SC[code];
+  if (!sc) return;
+  keyMsg.setUint16(1, sc, true);
+  keyMsg.setUint8(3, down ? 1 : 0);
+  send(keyMsg.buffer);
+}
+
+addEventListener('keydown', e => {
+  if (!captured) return;
+  e.preventDefault();
+  if (e.code === 'KeyQ' && e.ctrlKey && e.altKey && e.shiftKey) { release(); return; }
+  sendKey(e.code, true);
+}, true);
+addEventListener('keyup', e => {
+  if (!captured) return;
+  e.preventDefault();
+  sendKey(e.code, false);
+}, true);
+
+const moveMsg = new DataView(new ArrayBuffer(5));
+moveMsg.setUint8(0, 1);
+const clamp16 = v => Math.max(-32768, Math.min(32767, v));
+function onMove(e) {
+  if (!captured) return;
+  const dx = Math.round(e.movementX), dy = Math.round(e.movementY);
+  if (dx === 0 && dy === 0) return;
+  moveMsg.setInt16(1, clamp16(dx), true);
+  moveMsg.setInt16(3, clamp16(dy), true);
+  sendFast(moveMsg.buffer);
+}
+// 'pointerrawupdate' delivers every mouse sample immediately; plain 'mousemove' is held back to the screen refresh.
+stage.addEventListener('onpointerrawupdate' in stage ? 'pointerrawupdate' : 'mousemove', onMove);
+
+const btnMsg = new Uint8Array(3);
+btnMsg[0] = 2;
+function onButton(e, down) {
+  if (!captured) return;
+  e.preventDefault();
+  if (e.button > 4) return;
+  btnMsg[1] = e.button === 1 ? 1 : e.button === 2 ? 2 : e.button;   // 0 left, 1 middle, 2 right, 3 back, 4 forward
+  btnMsg[2] = down ? 1 : 0;
+  send(btnMsg.slice().buffer);
+}
+stage.addEventListener('mousedown', e => onButton(e, true));
+stage.addEventListener('mouseup', e => onButton(e, false));
+addEventListener('contextmenu', e => e.preventDefault());
+
+const wheelMsg = new DataView(new ArrayBuffer(5));
+wheelMsg.setUint8(0, 3);
+stage.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (!captured) return;
+  const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;   // lines / pages -> pixels
+  wheelMsg.setInt16(1, clamp16(Math.round(-e.deltaY * unit * 1.2)), true);
+  wheelMsg.setInt16(3, clamp16(Math.round(e.deltaX * unit * 1.2)), true);
+  send(wheelMsg.buffer);
+}, { passive: false });
+
+// ------------------------------------------------------------------ library, play, pause
+
+const TILE_COLOURS = [['#3b4cca', '#7b2ff7'], ['#0f766e', '#22c55e'], ['#b45309', '#f59e0b'], ['#9f1239', '#f43f5e'], ['#1e3a8a', '#06b6d4'], ['#581c87', '#db2777']];
+
+function renderGames(list) {
+  gamesEl.replaceChildren();
+  if (!playing) setStatus(list.length ? 'Pick a game to play.' : 'No games were found on the PC.', !list.length);
+  for (const g of list) {
+    let h = 0;
+    for (const ch of g.name) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    const [c1, c2] = TILE_COLOURS[h % TILE_COLOURS.length];
+    const tile = document.createElement('button');
+    tile.className = 'game';
+    tile.style.background = `linear-gradient(135deg, ${c1}, ${c2})`;
+    const add = (cls, text) => { const el = document.createElement('span'); el.className = cls; el.textContent = text; tile.append(el); };
+    add('letter', g.name.trim().charAt(0).toUpperCase());
+    if (g.art) {
+      // Pictures come from the PC itself (Steam's artwork cache or the game's own icon).
+      const img = document.createElement('img');
+      img.className = g.art;
+      img.alt = '';
+      img.loading = 'lazy';
+      img.addEventListener('load', () => tile.classList.add('has-' + g.art));
+      img.addEventListener('error', () => img.remove());
+      img.src = '/art/' + encodeURIComponent(g.id);
+      tile.append(img);
+      if (g.art === 'cover') add('shade', '');
+    }
+    if (g.running) add('badge', 'Running');
+    add('name', g.name);
+    add('source', g.source);
+    tile.addEventListener('click', () => startGame(g));
+    gamesEl.append(tile);
+  }
+}
+
+// Fullscreen, keyboard and mouse capture all need a click, so they happen right in the tile / Resume click.
+async function capture() {
+  try { await startAudio(); } catch (e) { console.warn('audio unavailable', e); }
+  try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch { /* still playable windowed */ }
+  try { if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock(); } catch { /* Esc will exit instead */ }
+  await lockPointer();
+  if (document.pointerLockElement !== stage) {
+    // Browsers refuse a new mouse capture for about a second after Esc released it. Try once more.
+    await new Promise(r => setTimeout(r, 1300));
+    await lockPointer();
+  }
+  wakeStream();
+  try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch { /* optional */ }
+}
+
+async function lockPointer() {
+  if (document.pointerLockElement === stage) return;
+  try { await stage.requestPointerLock({ unadjustedMovement: true }); }
+  catch { try { await stage.requestPointerLock(); } catch { /* the pause menu stays up; Resume tries again */ } }
+}
+
+// Make sure a live picture is showing: rebuild the decoder if the browser shut it down, and ask for a fresh full frame.
+function wakeStream() {
+  if (!playing || !streamCfg) return;
+  if (!decoder || decoder.state !== 'configured') configureDecoder();
+  else { waitingKey = true; send('{"t":"idr"}'); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeStream(); });
+
+async function startGame(g) {
+  playing = { id: g.id, name: g.name };
+  streamCfg = null;
+  ctx2d.fillRect(0, 0, screenEl.width, screenEl.height);
+  library.classList.add('hidden');
+  $('pauseTitle').textContent = g.name;
+  showToast(g.running ? `Connecting to ${g.name}…` : `Starting ${g.name}…`);
+  send(JSON.stringify({ t: 'play', id: g.id, ...(await streamSettings()) }));
+  await capture();
+  updateOverlays();
+}
+
+function showLibrary() {
+  clearTimeout(pictureTimer);
+  playing = null;
+  streamCfg = null;
+  showToast('');
+  library.classList.remove('hidden');
+  updateOverlays();
+}
+
+function leaveGame() {
+  if (document.pointerLockElement) document.exitPointerLock();
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  setHdrOutput(false);
+  showLibrary();
+  send('{"t":"games"}');
+}
+
+function updateOverlays() {
+  pause.classList.toggle('hidden', !playing || captured);
+  stage.classList.toggle('captured', captured);
+}
+
+function release() {
+  if (document.pointerLockElement) document.exitPointerLock();
+}
+
+document.addEventListener('pointerlockchange', () => {
+  captured = document.pointerLockElement === stage;
+  if (!captured) {
+    send('{"t":"release"}');                    // never leave a key held down on the PC
+    if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
+  }
+  updateOverlays();
+});
+addEventListener('blur', () => send('{"t":"release"}'));
+
+$('resume').addEventListener('click', capture);
+$('back').addEventListener('click', () => { send('{"t":"stop"}'); leaveGame(); });
+
+// ------------------------------------------------------------------ settings + stats
+
+function saveSettings() { localStorage.setItem('pfo', JSON.stringify(settings)); }
+async function applySettings() {
+  saveSettings();
+  if (playing) send(JSON.stringify({ t: 'set', ...(await streamSettings()) }));
+}
+for (const id of ['codec', 'fps', 'bitrate']) {
+  $(id).value = String(settings[id]);
+  $(id).addEventListener('change', e => { settings[id] = id === 'codec' ? e.target.value : +e.target.value; applySettings(); });
+}
+$('volume').value = String(settings.volume);
+$('volume').addEventListener('input', e => { settings.volume = +e.target.value; applyVolume(); saveSettings(); });
+applyVolume();
+for (const id of ['hdr', 'screensOff']) {
+  $(id).checked = settings[id];
+  $(id).addEventListener('change', e => { settings[id] = e.target.checked; applySettings(); });
+}
+$('adaptive').checked = settings.adaptive;
+$('adaptive').addEventListener('change', e => { settings.adaptive = e.target.checked; applySettings(); });
+$('stats').checked = settings.stats;
+$('stats').addEventListener('change', e => { settings.stats = e.target.checked; saveSettings(); });
+for (const id of ['openSettings', 'pauseSettings']) $(id).addEventListener('click', () => settingsPanel.classList.remove('hidden'));
+$('closeSettings').addEventListener('click', () => settingsPanel.classList.add('hidden'));
+$('logout').addEventListener('click', async () => {
+  await fetch('/api/logout', { method: 'POST' });
+  location.reload();
+});
+
+setInterval(() => {
+  const show = settings.stats && playing && streamCfg;
+  hud.style.display = show ? 'block' : 'none';
+  if (show) {
+    const n = st.frames || 1, h = st.host || {};
+    const lines = [
+      `${streamCfg.codec.toUpperCase()}${streamCfg.hdr ? ' HDR' : ''} ${streamCfg.width}x${streamCfg.height}  ${st.frames} fps  ${wt ? 'UDP' : 'TCP'}`,
+      `bitrate  ${((h.kbps || 0) / 1000).toFixed(1)} / ${((h.target || 0) / 1000).toFixed(0)} Mbps`,
+      `network  ${rtt.toFixed(0)} ms round trip` + (h.queueMs > 15 ? `  (+${h.queueMs.toFixed(0)} ms queued)` : ''),
+      `encode   ${(st.encSum / n).toFixed(1)} ms   decode ${(st.decodeSum / n).toFixed(1)} ms`,
+      `capture to screen  ${st.frames ? (st.totalSum / n).toFixed(0) : '-'} ms`,
+    ];
+    if (h.dropped) lines.push(`dropped  ${h.dropped} frames`);
+    if (st.repaired || st.lost) lines.push(`packets  ${st.repaired} repaired, ${st.lost} frames lost`);
+    hud.textContent = lines.join('\n');
+  }
+  st.frames = 0; st.decodeSum = 0; st.totalSum = 0; st.encSum = 0; st.repaired = 0; st.lost = 0;
+}, 1000);
+
+connect();

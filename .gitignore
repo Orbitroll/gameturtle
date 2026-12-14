@@ -1,0 +1,4 @@
+dist/
+server/target/
+.claude/
+*.old.exe

@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Play From Outside</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="stage">
+  <canvas id="screen" width="16" height="9"></canvas>
+  <video id="hdrScreen" muted playsinline autoplay disablepictureinpicture></video>
+  <canvas id="cursor" width="1" height="1"></canvas>
+</div>
+<div id="hud"></div>
+<div id="toast"></div>
+
+<!-- Game library: the first thing you see -->
+<div id="library" class="screen">
+  <header>
+    <h1>Your games</h1>
+    <div class="actions">
+      <button class="ghost" id="openSettings">Settings</button>
+      <button class="ghost" id="logout">Sign out</button>
+    </div>
+  </header>
+  <p class="status" id="status">Connecting…</p>
+  <div id="games"></div>
+</div>
+
+<!-- Shown over the game when the mouse is released -->
+<div id="pause" class="overlay hidden">
+  <div class="card">
+    <h1 id="pauseTitle">Paused</h1>
+    <p class="status" id="pauseStatus"></p>
+    <button class="primary" id="resume">Resume</button>
+    <div class="row2">
+      <button class="ghost" id="pauseSettings">Settings</button>
+      <button class="ghost" id="back">Back to games</button>
+    </div>
+    <p class="hint">While playing: hold <kbd>Esc</kbd> for two seconds, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>, to open this menu. The game keeps running on your PC.</p>
+  </div>
+</div>
+
+<div id="settings" class="overlay hidden">
+  <div class="card">
+    <h1>Settings</h1>
+    <div class="grid">
+      <label>Video format
+        <select id="codec">
+          <option value="auto">Auto (best this device decodes)</option>
+          <option value="av1">AV1</option>
+          <option value="hevc">HEVC (H.265)</option>
+          <option value="h264">H.264</option>
+        </select>
+      </label>
+      <label>Frame rate
+        <select id="fps">
+          <option value="30">30 fps</option>
+          <option value="60">60 fps</option>
+          <option value="90">90 fps</option>
+          <option value="120">120 fps</option>
+        </select>
+      </label>
+      <label>Max bitrate
+        <select id="bitrate">
+          <option value="5000">5 Mbps</option>
+          <option value="10000">10 Mbps</option>
+          <option value="15000">15 Mbps</option>
+          <option value="20000">20 Mbps</option>
+          <option value="30000">30 Mbps</option>
+          <option value="50000">50 Mbps</option>
+          <option value="80000">80 Mbps</option>
+        </select>
+      </label>
+      <label>Volume <span id="volumeText"></span>
+        <input type="range" id="volume" min="0" max="200" step="5">
+      </label>
+      <label class="row"><input type="checkbox" id="hdr"> HDR picture (when this screen and the PC's display are both in HDR mode)</label>
+      <label class="row"><input type="checkbox" id="screensOff"> Switch the PC's own monitors off while playing</label>
+      <label class="row"><input type="checkbox" id="adaptive"> Lower bitrate automatically on a slow connection</label>
+      <label class="row"><input type="checkbox" id="stats"> Show latency stats</label>
+    </div>
+    <button class="primary" id="closeSettings">Done</button>
+  </div>
+</div>
+<script src="/client.js"></script>
+</body>
+</html>
