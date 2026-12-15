@@ -377,6 +377,48 @@ impl Game {
         if result.0 as isize > 32 { Ok(()) } else { Err(format!("Windows could not start {}", self.name)) }
     }
 
+    /// The launcher's own window (for example Battle.net asking to sign in), its process and its title,
+    /// when this game is started through a launcher program that is showing one.
+    pub fn launcher_window(&self) -> Option<(isize, u32, String)> {
+        struct Scan {
+            exe: String,
+            paths: HashMap<u32, Option<String>>,
+            best: Option<(isize, u32, i64)>,
+        }
+        unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+            let scan = &mut *(l.0 as *mut Scan);
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+                return true.into();
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let path = scan.paths.entry(pid).or_insert_with(|| process_path(pid));
+            if path.as_deref() != Some(scan.exe.as_str()) {
+                return true.into();
+            }
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+            if r.right - r.left >= 300 && r.bottom - r.top >= 200 && scan.best.map_or(true, |b| area > b.2) {
+                scan.best = Some((h.0 as isize, pid, area));
+            }
+            true.into()
+        }
+        let exe = self.launch_file.to_lowercase();
+        if !exe.ends_with(".exe") || exe.starts_with(&format!("{}\\", self.dir.to_string_lossy().trim_end_matches('\\').to_lowercase())) {
+            return None;
+        }
+        let mut scan = Scan { exe, paths: HashMap::new(), best: None };
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut scan as *mut _ as isize));
+            scan.best.map(|b| {
+                let mut title = [0u16; 256];
+                let n = GetWindowTextW(HWND(b.0 as *mut c_void), &mut title).max(0) as usize;
+                (b.0, b.1, String::from_utf16_lossy(&title[..n]))
+            })
+        }
+    }
+
     /// The game's main window and its process, if the game is running.
     pub fn find_window(&self) -> Option<(isize, u32)> {
         struct Scan {

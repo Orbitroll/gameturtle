@@ -281,7 +281,11 @@ async fn play(shared: Arc<Shared>, game: Game, generation: u64) {
             send_json(&shared.out, json!({"t": "state", "s": "error", "msg": e}));
             return;
         }
-        for _ in 0..360 {
+        // While waiting for the game: if its launcher is showing a window instead (sign-in, an update, a question),
+        // stream that window, so it can be dealt with from here. The game takes over as soon as it opens.
+        let (mut shown, mut was_sign_in, mut tick, mut limit) = (None::<isize>, false, 0u32, 360u32);
+        while tick < limit {
+            tick += 1;
             tokio::time::sleep(Duration::from_millis(500)).await;
             if !current(&shared) {
                 return;
@@ -290,6 +294,47 @@ async fn play(shared: Arc<Shared>, game: Game, generation: u64) {
             if found.is_some() {
                 break;
             }
+            if tick < 16 {
+                continue;
+            }
+            match game.launcher_window() {
+                Some((h, p, title)) => {
+                    let title_low = title.to_lowercase();
+                    let sign_in = ["login", "log in", "sign in"].iter().any(|w| title_low.contains(w));
+                    if shown != Some(h) {
+                        shown = Some(h);
+                        limit = 1800; // someone is dealing with the launcher: allow 15 minutes
+                        println!("[{}]   the launcher is showing \"{title}\" instead of the game: streaming that window", crate::clock());
+                        let msg = if sign_in {
+                            format!("{} on your PC is asking you to sign in. Sign in here; {} starts afterwards.", game.source, game.name)
+                        } else {
+                            format!("{} on your PC is showing its own window. If it asks for something, answer it here; {} starts afterwards.", game.source, game.name)
+                        };
+                        send_json(&shared.out, json!({"t": "state", "s": "attention", "msg": msg}));
+                        shared.start_stream(h, p);
+                    }
+                    if was_sign_in && !sign_in {
+                        println!("[{}]   the launcher is signed in again: starting {}", crate::clock(), game.name);
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let _ = game.launch();
+                    }
+                    was_sign_in = sign_in;
+                }
+                None => {
+                    if shown.take().is_some() {
+                        shared.stop_stream();
+                        if was_sign_in {
+                            // The sign-in window closed: the launcher is signed in now, so ask it for the game again.
+                            was_sign_in = false;
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                            let _ = game.launch();
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_none() && shown.is_some() {
+            shared.stop_stream();
         }
         if found.is_some() {
             tokio::time::sleep(Duration::from_millis(1500)).await; // let a splash screen give way to the real window

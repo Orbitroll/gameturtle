@@ -29,6 +29,7 @@ const st = { frames: 0, decodeSum: 0, totalSum: 0, encSum: 0, host: null, repair
 let lastSeq = -1;
 
 function setStatus(text, err) { statusEl.textContent = text; statusEl.className = err ? 'status err' : 'status'; }
+let attentionUntil = 0;                        // keep a message that asks the player to act on screen for a while
 function showToast(text) { toast.textContent = text || ''; toast.style.display = text ? 'block' : 'none'; }
 
 // ------------------------------------------------------------------ connection
@@ -274,6 +275,7 @@ function onText(m) {
   } else if (m.t === 'state') {
     if (m.s === 'starting') showToast(`Starting ${m.name}…`);
     else if (m.s === 'playing') showToast(`Connecting to ${m.name}…`);
+    else if (m.s === 'attention') { showToast(m.msg); attentionUntil = performance.now() + 12000; }
     else if (m.s === 'error') { leaveGame(); setStatus(m.msg, true); }
   } else if (m.t === 'ended') {
     const name = playing ? playing.name : 'The game';
@@ -460,7 +462,7 @@ function onFrame(frame) {
   const ts = frame.timestamp;
   if (hdrWriter) hdrWriter.write(frame).catch(() => frame.close());   // the video element takes the frame over
   else ctx2d.drawImage(frame, 0, 0);
-  if (toast.style.display !== 'none') showToast('');
+  if (toast.style.display !== 'none' && performance.now() > attentionUntil) showToast('');
   gotPicture = true; decoderErrors = 0; shownVideo++;
   const m = pending.get(ts);
   if (!hdrWriter) frame.close();
