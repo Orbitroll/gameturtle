@@ -570,7 +570,7 @@ fn read_settings(v: &serde_json::Value, max: u32, s: &mut Settings) {
     }
 }
 
-pub async fn run(socket: WebSocket, app: Arc<App>) {
+pub async fn run(socket: WebSocket, app: Arc<App>, from: String) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
@@ -579,7 +579,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
     if let Some(old) = app.active.lock().unwrap().replace(kick.clone()) {
         old.notify_one();
     }
-    println!("[{}] client connected", crate::clock());
+    println!("[{}] client connected from {from}", crate::clock());
 
     // The UDP fast path attaches here once the browser connects it and presents this one-time token.
     let (udp_tx, mut udp_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -637,7 +637,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
     loop {
         let msg = tokio::select! {
             m = ws_rx.next() => m,
-            _ = kick.notified() => None,
+            _ = kick.notified() => {
+                // Opened somewhere else: tell this browser, so it waits for a click instead of taking the PC straight back.
+                send_json(&out, json!({"t": "taken"}));
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                None
+            }
             d = udp_rx.recv() => {
                 if let Some(d) = d {
                     if d.first() == Some(&udp::LINK_LOST) {
@@ -725,5 +730,5 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
             *active = None;
         }
     }
-    println!("[{}] client disconnected", crate::clock());
+    println!("[{}] client disconnected ({from})", crate::clock());
 }

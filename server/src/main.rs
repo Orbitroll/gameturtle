@@ -293,12 +293,12 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE}=; Path=/; Max-Age=0"))]).into_response()
 }
 
-async fn socket(State(web): State<Web>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+async fn socket(State(web): State<Web>, ConnectInfo(addr): ConnectInfo<SocketAddr>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     if !signed_in(&web, &headers) || !same_origin(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let app = web.app.clone();
-    ws.max_message_size(64 * 1024).on_upgrade(move |s| session::run(s, app))
+    ws.max_message_size(64 * 1024).on_upgrade(move |s| session::run(s, app, addr.ip().to_string()))
 }
 
 fn router(web: Web) -> Router {

@@ -117,17 +117,35 @@ function connect() {
 }
 
 // The link dropped (sleep, network change, server restart). Reconnect, and go straight back into the game being played.
-let lostWhy = '';
+let lostWhy = '', taken = false;
 function connectionLost() {
   const dead = ws;
   ws = null;
   closeUdp();
   if (dead) { dead.onclose = null; dead.onmessage = null; try { dead.close(); } catch { /* already gone */ } }
   if (document.pointerLockElement) document.exitPointerLock();
+  if (taken) return;                           // in use elsewhere: wait for a click, or the two would throw each other out forever
   if (++failedConnects >= 4) { location.reload(); return; }   // session probably expired: back to sign-in
   if (playing) { rejoin = true; showToast('Connection lost. Reconnecting…'); }
   else { gamesEl.replaceChildren(); setStatus('Connection lost. Reconnecting…', true); }
   setTimeout(connect, 1200);
+}
+
+// The PC was opened from another tab or device. Only one can use it at a time, so this one stops until asked.
+function takenElsewhere() {
+  if (taken) return;
+  taken = true;
+  showToast('');
+  const cover = document.createElement('div');
+  cover.style.cssText = 'position:fixed;inset:0;z-index:1000;background:#0b0d12;color:#e8eaf0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;font:16px system-ui;text-align:center;padding:24px';
+  const text = document.createElement('p');
+  text.textContent = 'Your PC was opened in another tab or on another device. Only one can play at a time.';
+  const here = document.createElement('button');
+  here.className = 'primary';
+  here.textContent = 'Play here instead';
+  here.onclick = () => location.reload();
+  cover.append(text, here);
+  document.body.append(cover);
 }
 
 function send(data) { if (ws && ws.readyState === 1) ws.send(data); }
@@ -263,6 +281,7 @@ setInterval(() => {
 }, 1000);
 
 function onText(m) {
+  if (m.t === 'taken') { takenElsewhere(); return; }
   if (m.t === 'games') {
     renderGames(m.list);
     if (rejoin && playing) {                    // reconnected mid-game: pick the stream back up
