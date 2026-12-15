@@ -548,6 +548,10 @@ fn main() {
             monitors::test(false);
             Ok(())
         }
+        Some("cover-test") => {
+            monitors::cover_test();
+            Ok(())
+        }
         Some("games") => {
             for g in games::detect(&cfg.games) {
                 println!("{:<45} {:<12} {}", g.name, g.source, if g.find_window().is_some() { "running" } else { "" });
