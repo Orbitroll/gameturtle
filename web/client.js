@@ -54,7 +54,7 @@ async function pickCodec() {
 
 // ------------------------------------------------------------------ no picture: recover without the player's help
 // If no picture shows within a few seconds, first drop the UDP fast path, then try the next video format.
-const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadCodecs') || '[]'));   // formats this device failed to show
+const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadFormats') || '[]'));   // formats this device failed to show
 let pictureTimer = 0, gotPicture = false, udpBlocked = false, decoderErrors = 0;
 
 function watchForPicture() {
@@ -81,10 +81,11 @@ async function tryNextCodec() {
   if (!streamCfg) { pictureTimer = setTimeout(noPicture, 4000); return; }
   report(`no picture with ${streamCfg.codec}: trying another video format`);
   badCodecs.add(streamCfg.codec);
-  localStorage.setItem('pfoBadCodecs', JSON.stringify([...badCodecs]));
+  // Remember it for next time only when the decoder itself reported failing; "no picture" alone can have other causes.
+  if (decoderErrors) localStorage.setItem('pfoBadFormats', JSON.stringify([...badCodecs]));
   if (badCodecs.size >= 3) {
     badCodecs.clear();
-    localStorage.removeItem('pfoBadCodecs');
+    localStorage.removeItem('pfoBadFormats');
     leaveGame();
     setStatus('This browser could not show the picture. Try Chrome or Edge.', true);
     return;

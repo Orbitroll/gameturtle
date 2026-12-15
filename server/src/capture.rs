@@ -157,6 +157,10 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
         let interval = Duration::from_micros(1_000_000 / fps as u64);
         let mut next_allowed = Instant::now();
         let mut have_image = false;
+        // A picture that is not changing (a menu, a launcher window) is still sent again several times a second:
+        // some decoders only show a frame once the next one arrives, and the browser can tell the stream is alive.
+        let repeat_after = Duration::from_millis(100);
+        let mut last_sent = Instant::now();
         let src_box = D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
 
         let result = loop {
@@ -196,13 +200,14 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
                 }
                 let _ = frame.Close();
                 have_image = true;
-            } else if !(have_image && ctl.idr.load(Ordering::Relaxed)) {
+            } else if !(have_image && (ctl.idr.load(Ordering::Relaxed) || last_sent.elapsed() >= repeat_after)) {
                 if !signalled && !IsWindow(HWND(hwnd as *mut c_void)).as_bool() {
                     break Ok(Outcome::Stopped); // the game closed
                 }
-                continue; // picture unchanged and nobody needs a keyframe
+                continue; // picture unchanged, sent recently, and nobody needs a keyframe
             }
 
+            last_sent = Instant::now();
             encoder.set_bitrate(ctl.bitrate_kbps.load(Ordering::Relaxed));
             let force_key = ctl.idr.swap(false, Ordering::Relaxed);
             let mut failed = None;
