@@ -14,7 +14,7 @@ const CODECS_HDR = { hevc: 'hvc1.2.4.L153.B0', av1: 'av01.0.13M.10' };   // 10-b
 const hdrScreen = $('hdrScreen');
 let hdrWriter = null;
 
-const settings = Object.assign({ codec: 'auto', fps: 60, bitrate: 20000, adaptive: true, stats: false, volume: 100, hdr: true, screensOff: true },
+const settings = Object.assign({ codec: 'auto', fps: 60, bitrate: 20000, size: 0, adaptive: true, stats: false, volume: 100, hdr: true, screensOff: true },
   JSON.parse(localStorage.getItem('pfo') || '{}'));
 
 let ws = null, decoder = null, streamCfg = null, waitingKey = true, failedConnects = 0;
@@ -98,7 +98,7 @@ async function tryNextCodec() {
 }
 
 async function streamSettings() {
-  return { codec: await pickCodec(), fps: settings.fps, bitrate: settings.bitrate, adaptive: settings.adaptive, hdr: wantHdr(), screensOff: settings.screensOff };
+  return { codec: await pickCodec(), fps: settings.fps, bitrate: settings.bitrate, height: settings.size, startBitrate: +localStorage.getItem('pfoLastBitrate') || 0, adaptive: settings.adaptive, hdr: wantHdr(), screensOff: settings.screensOff };
 }
 
 function connect() {
@@ -292,13 +292,15 @@ function onText(m) {
     if (rtt <= bestRtt) { bestRtt = rtt; clockOffset = m.h - (m.c + rtt / 2); }
   } else if (m.t === 'stat') {
     st.host = m;
+    // Remember the bitrate this connection settled on, so the next game starts there instead of too high.
+    if (gotPicture && m.target && ++statCount % 10 === 0) localStorage.setItem('pfoLastBitrate', String(m.target));
     checkStream(m);
   }
 }
 
 // Once a second the PC says how many frames it sent. If it is sending and nothing arrives here, or frames arrive
 // and no picture comes out, the stream is frozen: fix it without waiting for the player to notice.
-let rxVideo = 0, shownVideo = 0, silent = 0, blind = 0;
+let rxVideo = 0, shownVideo = 0, silent = 0, blind = 0, statCount = 0;
 function checkStream(m) {
   if (!playing || !streamCfg || !gotPicture || document.hidden) { rxVideo = 0; shownVideo = 0; silent = 0; blind = 0; return; }
   silent = m.fps >= 5 && rxVideo === 0 ? silent + 1 : 0;
@@ -370,6 +372,35 @@ function decodeFrame(dv, buf, key) {
   decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: new Uint8Array(buf, 16) }));
 }
 
+const SOUND_STEPS = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+  157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+  2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289,
+  16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
+const SOUND_MOVES = [-1, -1, -1, -1, 2, 4, 6, 8];
+const soundLast = [0, 0];                      // the last sample played per side, to smooth the join between blocks
+
+// Turns a small-sound block back into ordinary 16-bit stereo at the full sample rate.
+function unpackSound(dv, length) {
+  const predicted = [dv.getInt16(8, true), dv.getInt16(12, true)], index = [dv.getUint8(10), dv.getUint8(14)];
+  const n = length - 16, out = new Int16Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const byte = dv.getUint8(16 + i);
+    for (let ch = 0; ch < 2; ch++) {
+      const code = (byte >> (4 * ch)) & 15, step = SOUND_STEPS[Math.min(index[ch], 88)];
+      let delta = step >> 3;
+      if (code & 4) delta += step;
+      if (code & 2) delta += step >> 1;
+      if (code & 1) delta += step >> 2;
+      predicted[ch] = Math.max(-32768, Math.min(32767, predicted[ch] + (code & 8 ? -delta : delta)));
+      index[ch] = Math.max(0, Math.min(88, index[ch] + SOUND_MOVES[code & 7]));
+      out[i * 4 + ch] = (soundLast[ch] + predicted[ch]) >> 1;   // back to the full rate: one sample in between
+      out[i * 4 + 2 + ch] = predicted[ch];
+      soundLast[ch] = predicted[ch];
+    }
+  }
+  return out;
+}
+
 function onBinary(buf) {
   const dv = new DataView(buf);
   switch (dv.getUint8(0)) {
@@ -415,6 +446,14 @@ function onBinary(buf) {
       audioRate = dv.getUint32(4, true);
       if (audioNode && audioCtx.sampleRate === audioRate) {
         const pcm = new Int16Array(buf.slice(8));
+        audioNode.port.postMessage(pcm, [pcm.buffer]);
+      }
+      break;
+    }
+    case 6: {                                  // small sound for a slow connection: half rate, 4 bits a sample
+      audioRate = dv.getUint32(4, true);
+      if (audioNode && audioCtx.sampleRate === audioRate) {
+        const pcm = unpackSound(dv, buf.byteLength);
         audioNode.port.postMessage(pcm, [pcm.buffer]);
       }
       break;
@@ -478,7 +517,11 @@ function onFrame(frame) {
 
 // Fit the picture into the window, keeping its shape.
 function layout() {
-  const W = stage.clientWidth, H = stage.clientHeight, w = screenEl.width, h = screenEl.height;
+  // Everything is laid out in the game window's own size, also when the picture is sent smaller and stretched back.
+  const W = stage.clientWidth, H = stage.clientHeight;
+  const w = (streamCfg && streamCfg.srcWidth) || screenEl.width, h = (streamCfg && streamCfg.srcHeight) || screenEl.height;
+  screenEl.style.width = w + 'px';
+  screenEl.style.height = h + 'px';
   view.scale = Math.min(W / w, H / h);
   view.left = (W - w * view.scale) / 2;
   view.top = (H - h * view.scale) / 2;
@@ -722,7 +765,7 @@ async function applySettings() {
   saveSettings();
   if (playing) send(JSON.stringify({ t: 'set', ...(await streamSettings()) }));
 }
-for (const id of ['codec', 'fps', 'bitrate']) {
+for (const id of ['codec', 'fps', 'bitrate', 'size']) {
   $(id).value = String(settings[id]);
   $(id).addEventListener('change', e => { settings[id] = id === 'codec' ? e.target.value : +e.target.value; applySettings(); });
 }
@@ -750,7 +793,7 @@ setInterval(() => {
   if (show) {
     const n = st.frames || 1, h = st.host || {};
     const lines = [
-      `${streamCfg.codec.toUpperCase()}${streamCfg.hdr ? ' HDR' : ''} ${streamCfg.width}x${streamCfg.height}  ${st.frames} fps  ${wt ? 'UDP' : 'TCP'}`,
+      `${streamCfg.codec.toUpperCase()}${streamCfg.hdr ? ' HDR' : ''} ${streamCfg.width}x${streamCfg.height}${streamCfg.srcHeight > streamCfg.height ? ' (of ' + streamCfg.srcHeight + 'p)' : ''}  ${st.frames} fps  ${wt ? 'UDP' : 'TCP'}`,
       `bitrate  ${((h.kbps || 0) / 1000).toFixed(1)} / ${((h.target || 0) / 1000).toFixed(0)} Mbps`,
       `network  ${rtt.toFixed(0)} ms round trip` + (h.queueMs > 15 ? `  (+${h.queueMs.toFixed(0)} ms queued)` : ''),
       `encode   ${(st.encSum / n).toFixed(1)} ms   decode ${(st.decodeSum / n).toFixed(1)} ms`,

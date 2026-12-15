@@ -49,6 +49,24 @@ struct Settings {
     hdr: bool,
     /// Switch the PC's own monitors off while streaming.
     screens_off: bool,
+    /// Tallest picture to send, in lines. 0 = choose from the connection's speed.
+    max_height: u32,
+    /// Bitrate to begin at (what worked last time on this browser). 0 = not known.
+    start_bitrate: u32,
+}
+
+/// Lowest bitrate the stream will go down to.
+const MIN_BITRATE: u32 = 1000;
+
+/// The picture size that still looks decent at a bitrate (kbit/s).
+fn height_for(kbps: u32) -> u32 {
+    match kbps {
+        0..=2499 => 540,
+        2500..=4999 => 720,
+        5000..=8999 => 1080,
+        9000..=13999 => 1440,
+        _ => 100_000, // no limit: the game window's own size
+    }
 }
 
 /// Flow control: the browser acknowledges every frame on arrival. Rising delay over the best-case
@@ -65,6 +83,7 @@ struct Flow {
     delay: f64,
     last_decrease: f64,
     last_increase: f64,
+    height_changed: f64,
     bitrate: u32,
     settings: Settings,
     bytes: u64,
@@ -74,17 +93,46 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(settings: Settings) -> Self {
+    /// `carry` is the bitrate of the stream this one replaces (the same connection), if any.
+    fn new(settings: Settings, carry: Option<u32>) -> Self {
+        let max = settings.max_bitrate.max(MIN_BITRATE);
+        let start = match (settings.adaptive, carry, settings.start_bitrate) {
+            (false, _, _) => max,
+            (true, Some(b), _) => b,
+            (true, None, 0) => 8000, // unknown connection: begin in the middle and move from there
+            (true, None, b) => b,
+        }
+        .clamp(MIN_BITRATE, max);
         Flow {
             seq: 0, last_ack: 0, dropping: false, need_key: true, send_times: [0.0; 1024],
-            min_rtt: f64::MAX, min_rtt_next: f64::MAX, min_rtt_rotate: 0.0, delay: 0.0, last_decrease: 0.0, last_increase: 0.0,
-            bitrate: settings.max_bitrate, settings, bytes: 0, frames: 0, dropped: 0, encode_us: 0,
+            min_rtt: f64::MAX, min_rtt_next: f64::MAX, min_rtt_rotate: 0.0, delay: 0.0, last_decrease: 0.0, last_increase: 0.0, height_changed: now_ms(),
+            bitrate: start, settings, bytes: 0, frames: 0, dropped: 0, encode_us: 0,
         }
     }
 
+    /// The picture height limit to begin with.
+    fn height(&self) -> u32 {
+        if self.settings.max_height != 0 { self.settings.max_height } else { height_for(self.bitrate) }
+    }
+
     fn set_bitrate(&mut self, kbps: u32, ctl: &Ctl) {
-        self.bitrate = kbps.clamp(1500, self.settings.max_bitrate.max(1500));
+        self.bitrate = kbps.clamp(MIN_BITRATE, self.settings.max_bitrate.max(MIN_BITRATE));
         ctl.bitrate_kbps.store(self.bitrate, Ordering::Relaxed);
+        if self.settings.max_height != 0 {
+            return; // the player chose a size
+        }
+        // Follow the connection with the picture size too. Going smaller is quick; going bigger waits until the
+        // bitrate is comfortably above the step, so the size does not flip back and forth.
+        let (now, current, want) = (now_ms(), ctl.max_height.load(Ordering::Relaxed), height_for(self.bitrate));
+        let change = if want < current {
+            now - self.height_changed > 3000.0
+        } else {
+            want > current && now - self.height_changed > 15_000.0 && height_for((self.bitrate as f64 / 1.3) as u32) >= want
+        };
+        if change {
+            ctl.max_height.store(want, Ordering::Relaxed);
+            self.height_changed = now;
+        }
     }
 
     fn on_ack(&mut self, n: u32, ctl: &Ctl) {
@@ -128,10 +176,10 @@ struct Sink {
 }
 
 impl VideoSink for Sink {
-    fn format(&mut self, width: u32, height: u32, hdr: bool) {
+    fn format(&mut self, width: u32, height: u32, hdr: bool, window: (u32, u32)) {
         self.flow.lock().unwrap().need_key = true;
         let codec = match self.codec { 2 => "av1", 1 => "hevc", _ => "h264" };
-        send_json(&self.out, json!({"t": "cfg", "codec": codec, "width": width, "height": height, "fps": self.fps, "hdr": hdr}));
+        send_json(&self.out, json!({"t": "cfg", "codec": codec, "width": width, "height": height, "srcWidth": window.0, "srcHeight": window.1, "fps": self.fps, "hdr": hdr}));
     }
 
     fn frame(&mut self, data: &[u8], key: bool, capture_ms: f64, encode_us: u32) {
@@ -231,11 +279,15 @@ impl Shared {
     }
 
     fn start_stream(&self, hwnd: isize, pid: u32) {
+        // A stream that replaces another one (launcher to game, a new window, changed settings) keeps its bitrate.
+        let carry = self.stream.lock().unwrap().is_some().then(|| self.flow.lock().unwrap().lock().unwrap().bitrate);
         self.stop_stream();
         let settings = *self.settings.lock().unwrap();
-        let flow = Arc::new(Mutex::new(Flow::new(settings)));
+        let flow = Flow::new(settings, carry);
+        let (bitrate, height) = (flow.bitrate, flow.height());
+        let flow = Arc::new(Mutex::new(flow));
         *self.flow.lock().unwrap() = flow.clone();
-        let ctl = Arc::new(Ctl { stop: AtomicBool::new(false), idr: AtomicBool::new(true), bitrate_kbps: AtomicU32::new(settings.max_bitrate) });
+        let ctl = Arc::new(Ctl { stop: AtomicBool::new(false), idr: AtomicBool::new(true), bitrate_kbps: AtomicU32::new(bitrate), max_height: AtomicU32::new(height) });
         let audio_stop = Arc::new(AtomicBool::new(false));
 
         input::game_has_focus(hwnd); // bring the game to the front (restores it if minimised)
@@ -245,7 +297,8 @@ impl Shared {
         let video_ctl = ctl.clone();
         let video = std::thread::Builder::new().name("video".into()).spawn(move || run_video(hwnd, settings.codec, settings.fps, settings.hdr, video_ctl, sink)).unwrap();
 
-        let (link, stop) = (self.link.clone(), audio_stop.clone());
+        let (link, stop, audio_ctl) = (self.link.clone(), audio_stop.clone(), ctl.clone());
+        let mut compressor = audio::Compressor::new();
         let audio = std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
@@ -253,6 +306,11 @@ impl Shared {
                     pid,
                     stop,
                     Box::new(move |pcm| {
+                        // On a slow connection full-quality sound would take most of the line: send it small instead.
+                        if audio_ctl.bitrate_kbps.load(Ordering::Relaxed) < 6000 {
+                            link.media(compressor.pack(pcm));
+                            return;
+                        }
                         let mut buf = Vec::with_capacity(8 + pcm.len());
                         buf.extend_from_slice(&[2, 2, 0, 0]);
                         buf.extend_from_slice(&audio::SAMPLE_RATE.to_le_bytes());
@@ -465,7 +523,13 @@ fn read_settings(v: &serde_json::Value, max: u32, s: &mut Settings) {
         s.fps = (f as u32).clamp(15, 240);
     }
     if let Some(b) = v["bitrate"].as_u64() {
-        s.max_bitrate = (b as u32).clamp(1500, max);
+        s.max_bitrate = (b as u32).clamp(MIN_BITRATE, max);
+    }
+    if let Some(h) = v["height"].as_u64() {
+        s.max_height = if h == 0 { 0 } else { (h as u32).clamp(360, 100_000) };
+    }
+    if let Some(b) = v["startBitrate"].as_u64() {
+        s.start_bitrate = (b as u32).min(max);
     }
     if let Some(a) = v["adaptive"].as_bool() {
         s.adaptive = a;
@@ -495,12 +559,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
     let token = crate::random_token();
     app.udp_tokens.lock().unwrap().insert(token.clone(), Arc::downgrade(&slot));
 
-    let settings = Settings { codec: 0, fps: 60, max_bitrate: 20000, adaptive: true, hdr: false, screens_off: false };
+    let settings = Settings { codec: 0, fps: 60, max_bitrate: 20000, adaptive: true, hdr: false, screens_off: false, max_height: 0, start_bitrate: 0 };
     let shared = Arc::new(Shared {
         out: out.clone(),
         link: Link { out: out.clone(), slot: slot.clone() },
         settings: Mutex::new(settings),
-        flow: Mutex::new(Arc::new(Mutex::new(Flow::new(settings)))),
+        flow: Mutex::new(Arc::new(Mutex::new(Flow::new(settings, None)))),
         stream: Mutex::new(None),
         target: AtomicIsize::new(0),
         generation: AtomicU64::new(0),

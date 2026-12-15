@@ -43,15 +43,22 @@ pub fn sdr_white_nits() -> Option<f32> {
 
 const SHADER: &str = r#"
 Texture2D<float4> src : register(t0);
-cbuffer Params : register(b0) { float scale; float hdr_out; float2 unused; };
+SamplerState smp : register(s0);
+// mode: 0 = HDR display to a normal picture, 1 = HDR display to true HDR, 2 = normal display (only resized).
+cbuffer Params : register(b0) { float scale; float mode; float2 inv_size; float spread; float3 unused; };
 
 float4 vs(uint id : SV_VertexID) : SV_Position {
     return float4((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0, 0.0, 1.0);   // one triangle covering the screen
 }
 
 float4 ps(float4 pos : SV_Position) : SV_Target {
-    float3 lin = src.Load(int3(pos.xy, 0)).rgb;   // linear light, 1.0 = 80 nits, BT.709 primaries
-    if (hdr_out > 0.5) {
+    // Four samples spread inside the output pixel: a clean picture when it is being made smaller (spread is 0 at full size).
+    float2 uv = pos.xy * inv_size, q = inv_size * spread;
+    float3 lin = (src.SampleLevel(smp, uv + float2(-q.x, -q.y), 0).rgb + src.SampleLevel(smp, uv + float2(q.x, -q.y), 0).rgb
+                + src.SampleLevel(smp, uv + float2(-q.x, q.y), 0).rgb + src.SampleLevel(smp, uv + float2(q.x, q.y), 0).rgb) * 0.25;
+    if (mode > 1.5) return float4(lin, 1.0);
+    // From here: linear light, 1.0 = 80 nits, BT.709 primaries.
+    if (mode > 0.5) {
         // True HDR: keep the full range. Convert to BT.2020 primaries and the PQ curve (HDR10).
         float3 wide = float3(dot(lin, float3(0.6274, 0.3293, 0.0433)), dot(lin, float3(0.0691, 0.9195, 0.0114)), dot(lin, float3(0.0164, 0.0880, 0.8956)));
         float3 y = pow(saturate(max(wide, 0.0) * (80.0 / 10000.0)), 0.1593017578125);
@@ -69,8 +76,9 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 "#;
 
-/// Draws an HDR frame into the 8-bit encoder texture with the brightness corrected.
+/// Draws a captured frame into the encoder texture: brightness corrected on an HDR display, and resized if asked.
 pub struct Converter {
+    sampler: ID3D11SamplerState,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     params: ID3D11Buffer,
@@ -90,7 +98,8 @@ unsafe fn compile(entry: PCSTR, profile: PCSTR) -> Result<ID3DBlob, String> {
 }
 
 impl Converter {
-    pub fn new(device: &ID3D11Device, target: &ID3D11Texture2D, width: u32, height: u32, sdr_white_nits: f32, hdr_out: bool) -> Result<Self, String> {
+    /// `width` x `height` is the size of `target`. `sdr_white_nits` is None when the display is not in HDR mode.
+    pub fn new(device: &ID3D11Device, target: &ID3D11Texture2D, width: u32, height: u32, sdr_white_nits: Option<f32>, hdr_out: bool, resized: bool) -> Result<Self, String> {
         unsafe {
             let e = |x: windows::core::Error| format!("HDR converter: {x}");
             let vs_code = compile(s!("vs"), s!("vs_5_0"))?;
@@ -101,12 +110,25 @@ impl Converter {
             device.CreatePixelShader(bytes(&ps_code), None, Some(&mut ps)).map_err(e)?;
             device.CreateRenderTargetView(target, None, Some(&mut rtv)).map_err(e)?;
 
-            let params = [80.0 / sdr_white_nits, if hdr_out { 1.0 } else { 0.0 }, 0.0, 0.0f32];
-            let desc = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let mode = match (sdr_white_nits, hdr_out) { (None, _) => 2.0, (Some(_), true) => 1.0, (Some(_), false) => 0.0 };
+            let params = [80.0 / sdr_white_nits.unwrap_or(80.0), mode, 1.0 / width as f32, 1.0 / height as f32, if resized { 0.25 } else { 0.0 }, 0.0, 0.0, 0.0f32];
+            let mut sampler = None;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&sampler_desc, Some(&mut sampler)).map_err(e)?;
+            let desc = D3D11_BUFFER_DESC { ByteWidth: 32, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             let init = D3D11_SUBRESOURCE_DATA { pSysMem: params.as_ptr() as *const c_void, ..Default::default() };
             device.CreateBuffer(&desc, Some(&init), Some(&mut buffer)).map_err(e)?;
 
             Ok(Converter {
+                sampler: sampler.unwrap(),
                 vs: vs.unwrap(),
                 ps: ps.unwrap(),
                 params: buffer.unwrap(),
@@ -127,6 +149,7 @@ impl Converter {
             context.VSSetShader(&self.vs, None);
             context.PSSetShader(&self.ps, None);
             context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.PSSetShaderResources(0, Some(&[view]));
             context.Draw(3, 0);
             context.PSSetShaderResources(0, Some(&[None]));

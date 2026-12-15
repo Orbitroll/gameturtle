@@ -40,7 +40,9 @@ async fn main() {
     rx.read_exact(&mut reply).await.unwrap();
     println!("UDP link: {} (max datagram {:?})", String::from_utf8_lossy(&reply), conn.max_datagram_size());
 
-    ws.send(Message::Text(serde_json::json!({"t": "play", "id": id.unwrap(), "codec": args.get(4).map(String::as_str).unwrap_or("h264"), "hdr": args.get(5).is_some_and(|h| h == "hdr"), "screensOff": false, "fps": 60, "bitrate": 20000, "adaptive": true}).to_string())).await.unwrap();
+    ws.send(Message::Text(serde_json::json!({"t": "play", "id": id.unwrap(), "codec": args.get(4).map(String::as_str).unwrap_or("h264"), "hdr": args.get(5).is_some_and(|h| h == "hdr"), "screensOff": false, "fps": 60, "bitrate": 20000, "adaptive": true,
+        "height": std::env::var("PFO_TEST_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0),
+        "startBitrate": std::env::var("PFO_TEST_START").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)}).to_string())).await.unwrap();
 
     let (mut ws_video, mut ws_audio, mut ws_other) = (0u32, 0u32, 0u32);
     let (mut datagrams, mut parity, mut video, mut keys, mut audio, mut small, mut bytes) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u64);
@@ -53,7 +55,18 @@ async fn main() {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             m = ws.next() => match m {
-                Some(Ok(Message::Binary(b))) => match b[0] { 1 => ws_video += 1, 2 => ws_audio += 1, _ => ws_other += 1 },
+                Some(Ok(Message::Binary(b))) => match b[0] {
+                    1 => {
+                        // Full frames arrive here; they belong in the dump and are acknowledged like the rest.
+                        ws_video += 1;
+                        if let Some(f) = dump.as_mut() { use std::io::Write; f.write_all(&b[16..]).unwrap(); }
+                        let mut ack = vec![5u8];
+                        ack.extend_from_slice(&b[4..8]);
+                        let _ = conn.send_datagram(ack);
+                    }
+                    2 => ws_audio += 1,
+                    _ => ws_other += 1,
+                },
                 Some(Ok(Message::Text(t))) => { if t.contains("\"state\"") || t.contains("\"cfg\"") { println!("  ws: {t}"); } }
                 _ => {}
             },

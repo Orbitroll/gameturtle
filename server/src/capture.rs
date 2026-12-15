@@ -27,10 +27,23 @@ pub struct Ctl {
     pub stop: AtomicBool,
     pub idr: AtomicBool,
     pub bitrate_kbps: AtomicU32,
+    /// The picture is made smaller when the game window is taller than this many lines (a slow connection).
+    pub max_height: AtomicU32,
+}
+
+/// The size the picture is sent at: the window's own size, or smaller with the same shape when it is over the limit.
+fn output_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    if limit < 240 || height <= limit {
+        return (width, height);
+    }
+    let h = limit & !1;
+    let w = (((width as u64 * h as u64 + height as u64 / 2) / height as u64) as u32 + 1) & !1;
+    (w.max(64), h)
 }
 
 pub trait VideoSink: Send {
-    fn format(&mut self, width: u32, height: u32, hdr: bool);
+    /// The picture is `width` x `height`; the game window itself is `window` (bigger when the picture was made smaller).
+    fn format(&mut self, width: u32, height: u32, hdr: bool, window: (u32, u32));
     fn frame(&mut self, data: &[u8], key: bool, capture_ms: f64, encode_us: u32);
     fn log(&mut self, msg: &str);
 }
@@ -99,6 +112,9 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
         if width < 64 || height < 64 {
             return Err("the game window is too small to stream (is it minimised?)".into());
         }
+        let limit = ctl.max_height.load(Ordering::Relaxed);
+        let (out_w, out_h) = output_size(width, height, limit);
+        let resized = (out_w, out_h) != (width, height);
 
         // On an HDR display, capture the full brightness range and convert it ourselves; otherwise plain 8-bit.
         let hdr_white = crate::hdr::sdr_white_nits();
@@ -119,8 +135,8 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
         session.StartCapture().map_err(err("start capture"))?;
 
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: out_w,
+            Height: out_h,
             MipLevels: 1,
             ArraySize: 1,
             Format: if hdr_out { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM },
@@ -134,24 +150,26 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
         device.CreateTexture2D(&desc, None, Some(&mut enc_tex)).map_err(err("encoder texture"))?;
         let enc_tex = enc_tex.unwrap();
 
-        let converter = match hdr_white {
-            Some(nits) => {
-                if hdr_out {
-                    sink.log("the display is in HDR mode: sending true HDR (10-bit, HDR10)");
-                } else {
-                    sink.log(&format!("the display is in HDR mode (SDR brightness {nits:.0} nits): converting the picture to normal brightness"));
-                }
-                Some(crate::hdr::Converter::new(&device, &enc_tex, width, height, nits, hdr_out)?)
+        if let Some(nits) = hdr_white {
+            if hdr_out {
+                sink.log("the display is in HDR mode: sending true HDR (10-bit, HDR10)");
+            } else {
+                sink.log(&format!("the display is in HDR mode (SDR brightness {nits:.0} nits): converting the picture to normal brightness"));
             }
-            None => None,
+        }
+        let converter = if hdr_white.is_some() || resized {
+            Some(crate::hdr::Converter::new(&device, &enc_tex, out_w, out_h, hdr_white, hdr_out, resized)?)
+        } else {
+            None
         };
 
-        let mut encoder = Encoder::new(device.as_raw(), enc_tex.as_raw(), width, height, fps, ctl.bitrate_kbps.load(Ordering::Relaxed), codec, hdr_out)?;
+        let mut encoder = Encoder::new(device.as_raw(), enc_tex.as_raw(), out_w, out_h, fps, ctl.bitrate_kbps.load(Ordering::Relaxed), codec, hdr_out)?;
         sink.log(&format!(
-            "streaming the game window: {width}x{height} @ {fps} fps, {}",
-            match codec { 2 => "AV1", 1 => "HEVC", _ => "H.264" }
+            "streaming the game window: {out_w}x{out_h} @ {fps} fps, {}{}",
+            match codec { 2 => "AV1", 1 => "HEVC", _ => "H.264" },
+            if resized { format!(" (made smaller from {width}x{height} for the connection)") } else { String::new() }
         ));
-        sink.format(width, height, hdr_out);
+        sink.format(out_w, out_h, hdr_out, (width, height));
         ctl.idr.store(true, Ordering::Relaxed);
 
         let interval = Duration::from_micros(1_000_000 / fps as u64);
@@ -166,6 +184,9 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
         let result = loop {
             if ctl.stop.load(Ordering::Relaxed) {
                 break Ok(Outcome::Stopped);
+            }
+            if output_size(width, height, ctl.max_height.load(Ordering::Relaxed)) != (out_w, out_h) {
+                break Ok(Outcome::Resized); // the connection changed: restart at the new picture size
             }
             let signalled = rx.recv_timeout(Duration::from_millis(50)).is_ok();
             let now = Instant::now();
