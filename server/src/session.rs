@@ -77,6 +77,11 @@ struct Flow {
     dropping: bool,
     need_key: bool,
     send_times: [f64; 1024],
+    /// Whether each recent frame was acknowledged. Over UDP an overloaded line loses frames instead of delaying them.
+    arrived: [bool; 1024],
+    /// Frames up to here have been counted for loss; frames up to `tick_seq` were sent at least a second ago.
+    counted: u32,
+    tick_seq: u32,
     min_rtt: f64,
     min_rtt_next: f64,
     min_rtt_rotate: f64,
@@ -104,7 +109,7 @@ impl Flow {
         }
         .clamp(MIN_BITRATE, max);
         Flow {
-            seq: 0, last_ack: 0, dropping: false, need_key: true, send_times: [0.0; 1024],
+            seq: 0, last_ack: 0, dropping: false, need_key: true, send_times: [0.0; 1024], arrived: [false; 1024], counted: 0, tick_seq: 0,
             min_rtt: f64::MAX, min_rtt_next: f64::MAX, min_rtt_rotate: 0.0, delay: 0.0, last_decrease: 0.0, last_increase: 0.0, height_changed: now_ms(),
             bitrate: start, settings, bytes: 0, frames: 0, dropped: 0, encode_us: 0,
         }
@@ -135,10 +140,32 @@ impl Flow {
         }
     }
 
+    /// Once a second: the share of frames sent over a second ago that never arrived. Lowers the bitrate when it is high.
+    fn check_loss(&mut self, ctl: Option<&Ctl>) -> f64 {
+        let (from, total) = (self.counted, self.tick_seq.wrapping_sub(self.counted));
+        self.counted = self.tick_seq;
+        self.tick_seq = self.seq;
+        if total == 0 || total > 1000 {
+            return 0.0;
+        }
+        let lost = (1..=total).filter(|i| !self.arrived[(from.wrapping_add(*i) & 1023) as usize]).count();
+        let loss = lost as f64 / total as f64;
+        if let (true, true, Some(ctl)) = (self.settings.adaptive, total >= 10, ctl) {
+            if loss > 0.08 {
+                self.set_bitrate((self.bitrate as f64 * 0.7) as u32, ctl);
+                self.last_decrease = now_ms();
+            } else if loss > 0.02 {
+                self.last_decrease = now_ms(); // not clean enough to try a higher bitrate yet
+            }
+        }
+        loss
+    }
+
     fn on_ack(&mut self, n: u32, ctl: &Ctl) {
         if n.wrapping_sub(self.last_ack) < 0x8000_0000 {
             self.last_ack = n;
         }
+        self.arrived[(n & 1023) as usize] = true;
         let now = now_ms();
         let rtt = now - self.send_times[(n & 1023) as usize];
         if !(0.0..10_000.0).contains(&rtt) {
@@ -221,6 +248,7 @@ impl VideoSink for Sink {
         buf.extend_from_slice(&capture_ms.to_le_bytes());
         buf.extend_from_slice(data);
         f.send_times[(n & 1023) as usize] = now_ms();
+        f.arrived[(n & 1023) as usize] = false;
         f.bytes += data.len() as u64;
         f.frames += 1;
         f.encode_us += encode_us as u64;
@@ -590,10 +618,12 @@ pub async fn run(socket: WebSocket, app: Arc<App>) {
                 if s.target.load(Ordering::Relaxed) == 0 {
                     continue;
                 }
+                let ctl = s.stream.lock().unwrap().as_ref().map(|st| st.ctl.clone()); // taken before the flow lock, never inside it
                 let flow = s.flow.lock().unwrap().clone();
                 let mut f = flow.lock().unwrap();
                 let enc = if f.frames > 0 { f.encode_us as f64 / f.frames as f64 / 1000.0 } else { 0.0 };
-                send_json(&s.out, json!({"t": "stat", "kbps": f.bytes * 8 / 1000, "target": f.bitrate, "fps": f.frames, "dropped": f.dropped, "encMs": enc, "queueMs": f.delay}));
+                let loss = f.check_loss(ctl.as_deref());
+                send_json(&s.out, json!({"t": "stat", "kbps": f.bytes * 8 / 1000, "target": f.bitrate, "fps": f.frames, "loss": (loss * 100.0).round(), "dropped": f.dropped, "encMs": enc, "queueMs": f.delay}));
                 (f.bytes, f.frames, f.dropped, f.encode_us) = (0, 0, 0, 0);
             }
         })

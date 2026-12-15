@@ -794,7 +794,7 @@ setInterval(() => {
     const n = st.frames || 1, h = st.host || {};
     const lines = [
       `${streamCfg.codec.toUpperCase()}${streamCfg.hdr ? ' HDR' : ''} ${streamCfg.width}x${streamCfg.height}${streamCfg.srcHeight > streamCfg.height ? ' (of ' + streamCfg.srcHeight + 'p)' : ''}  ${st.frames} fps  ${wt ? 'UDP' : 'TCP'}`,
-      `bitrate  ${((h.kbps || 0) / 1000).toFixed(1)} / ${((h.target || 0) / 1000).toFixed(0)} Mbps`,
+      `bitrate  ${((h.kbps || 0) / 1000).toFixed(1)} / ${((h.target || 0) / 1000).toFixed(1)} Mbps   lost on the way ${h.loss || 0}%`,
       `network  ${rtt.toFixed(0)} ms round trip` + (h.queueMs > 15 ? `  (+${h.queueMs.toFixed(0)} ms queued)` : ''),
       `encode   ${(st.encSum / n).toFixed(1)} ms   decode ${(st.decodeSum / n).toFixed(1)} ms`,
       `capture to screen  ${st.frames ? (st.totalSum / n).toFixed(0) : '-'} ms`,
