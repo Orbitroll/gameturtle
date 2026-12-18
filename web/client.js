@@ -19,6 +19,7 @@ const settings = Object.assign({ codec: 'auto', fps: 60, bitrate: 20000, size: 0
 
 let ws = null, decoder = null, streamCfg = null, waitingKey = true, failedConnects = 0;
 let captured = false;
+let decodeCap = 0;                             // largest picture height this device's decoder managed, 0 = no limit known
 let playing = null;                            // { id, name } once a game was chosen
 let audioCtx = null, audioNode = null, audioRate = 48000;
 let clockOffset = 0, bestRtt = Infinity, rtt = 0;
@@ -98,7 +99,7 @@ async function tryNextCodec() {
 }
 
 async function streamSettings() {
-  return { codec: await pickCodec(), fps: settings.fps, bitrate: settings.bitrate, height: settings.size, startBitrate: +localStorage.getItem('pfoLastBitrate') || 0, adaptive: settings.adaptive, hdr: wantHdr(), screensOff: settings.screensOff };
+  return { codec: await pickCodec(), fps: settings.fps, bitrate: settings.bitrate, height: settings.size || decodeCap, startBitrate: +localStorage.getItem('pfoLastBitrate') || 0, adaptive: settings.adaptive, hdr: wantHdr(), screensOff: settings.screensOff };
 }
 
 function connect() {
@@ -358,6 +359,12 @@ async function configureDecoder() {
     error: e => {
       console.error('decoder error', e);
       report(`decoder error (${cfg.codec}): ${e && e.message}`);
+      if (decoder === d && gotPicture && cfg.height > 1080 && !decodeCap && !settings.size) {
+        // This device showed the picture until it grew: its decoder cannot take the larger size. Stay at 1080p.
+        decodeCap = 1080;
+        report('the decoder fails above 1080p: keeping the picture at 1080p');
+        streamSettings().then(c => send(JSON.stringify({ t: 'set', ...c })));
+      }
       if (decoder === d && !gotPicture && ++decoderErrors >= 3) { clearTimeout(pictureTimer); tryNextCodec(); return; }
       if (decoder === d) setTimeout(() => { if (decoder === d) configureDecoder(); }, 200);
     },
@@ -625,7 +632,8 @@ const moveMsg = new DataView(new ArrayBuffer(5));
 moveMsg.setUint8(0, 1);
 const clamp16 = v => Math.max(-32768, Math.min(32767, v));
 function onMove(e) {
-  if (!captured) return;
+  if (!captured || e.pointerType === 'touch') return;
+  if (touchMode) { mouseWithoutCapture(e); return; }
   const dx = Math.round(e.movementX), dy = Math.round(e.movementY);
   if (dx === 0 && dy === 0) return;
   moveMsg.setInt16(1, clamp16(dx), true);
@@ -634,6 +642,22 @@ function onMove(e) {
 }
 // 'pointerrawupdate' delivers every mouse sample immediately; plain 'mousemove' is held back to the screen refresh.
 stage.addEventListener('onpointerrawupdate' in stage ? 'pointerrawupdate' : 'mousemove', onMove);
+
+// A mouse on a device that cannot capture it (iPad): the pointer follows the mouse's place on the picture, and while
+// a button is held its movement is sent as movement, which is what a game reads to turn the camera.
+const loose = { x: 0, y: 0, fx: 0, fy: 0 };
+function mouseWithoutCapture(e) {
+  const dx = e.clientX - loose.x, dy = e.clientY - loose.y;
+  loose.x = e.clientX; loose.y = e.clientY;
+  if (!e.buttons) { loose.fx = loose.fy = 0; pointAt(e); return; }
+  loose.fx += dx / view.scale; loose.fy += dy / view.scale;
+  const mx = Math.trunc(loose.fx), my = Math.trunc(loose.fy);
+  if (!mx && !my) return;
+  loose.fx -= mx; loose.fy -= my;
+  moveMsg.setInt16(1, clamp16(mx), true);
+  moveMsg.setInt16(3, clamp16(my), true);
+  sendFast(moveMsg.buffer.slice(0));
+}
 
 const btnMsg = new Uint8Array(3);
 btnMsg[0] = 2;
@@ -701,11 +725,15 @@ async function capture() {
   try { await startAudio(); } catch (e) { console.warn('audio unavailable', e); }
   try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch { /* still playable windowed */ }
   try { if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock(); } catch { /* Esc will exit instead */ }
-  await lockPointer();
-  if (document.pointerLockElement !== stage) {
-    // Browsers refuse a new mouse capture for about a second after Esc released it. Try once more.
-    await new Promise(r => setTimeout(r, 1300));
+  if (touchOnly) { setTouchMode(true); }
+  else {
     await lockPointer();
+    if (document.pointerLockElement !== stage && !navigator.maxTouchPoints) {
+      // Browsers refuse a new mouse capture for about a second after Esc released it. Try once more.
+      await new Promise(r => setTimeout(r, 1300));
+      await lockPointer();
+    }
+    if (document.pointerLockElement !== stage && navigator.maxTouchPoints) setTouchMode(true);   // no mouse capture here: play by touch
   }
   wakeStream();
   try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch { /* optional */ }
@@ -747,6 +775,7 @@ function showLibrary() {
 }
 
 function leaveGame() {
+  if (touchMode) setTouchMode(false);
   if (document.pointerLockElement) document.exitPointerLock();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   if (decoder && decoder.state !== 'closed') decoder.close();
@@ -761,6 +790,7 @@ function updateOverlays() {
 }
 
 function release() {
+  if (touchMode) setTouchMode(false);
   if (document.pointerLockElement) document.exitPointerLock();
 }
 
@@ -773,6 +803,142 @@ document.addEventListener('pointerlockchange', () => {
   updateOverlays();
 });
 addEventListener('blur', () => send('{"t":"release"}'));
+
+// ------------------------------------------------------------------ playing by touch (tablet, phone)
+// Safari on iPad and iPhone cannot capture the mouse at all, and a finger is not a mouse anyway. So:
+//   tap = click where you touch,  drag = drag with the left button,  hold then drag = right button,
+//   two-finger tap = right click,  two fingers up/down or pinch = mouse wheel.
+const touchOnly = navigator.maxTouchPoints > 0 && (!stage.requestPointerLock || !matchMedia('(any-pointer: fine)').matches);
+let touchMode = false, gesture = null;
+const touchBar = $('touchBar'), touchKeys = $('touchKeys');
+if (navigator.maxTouchPoints > 0) $('pauseHint').textContent = 'By touch: tap to click, drag to drag with the left button, hold then drag for the right button, tap with two fingers for a right click, move two fingers or pinch for the mouse wheel. The game keeps running on your PC.';
+
+function setTouchMode(on) {
+  touchMode = on;
+  captured = on;
+  touchBar.classList.toggle('hidden', !on);
+  if (!on) { endGesture(); touchKeys.blur(); send('{"t":"release"}'); }
+  updateOverlays();
+}
+
+const absMsg = new DataView(new ArrayBuffer(5));
+absMsg.setUint8(0, 7);
+function pointAt(t) {
+  const w = (streamCfg && streamCfg.srcWidth) || screenEl.width, h = (streamCfg && streamCfg.srcHeight) || screenEl.height;
+  absMsg.setUint16(1, Math.max(0, Math.min(w - 1, Math.round((t.clientX - view.left) / view.scale))), true);
+  absMsg.setUint16(3, Math.max(0, Math.min(h - 1, Math.round((t.clientY - view.top) / view.scale))), true);
+  send(absMsg.buffer.slice(0));
+}
+function touchButton(b, down) { send(new Uint8Array([2, b, down ? 1 : 0]).buffer); }
+function endGesture() {
+  if (!gesture) return;
+  clearTimeout(gesture.timer);
+  if (gesture.button >= 0) touchButton(gesture.button, false);
+  gesture = null;
+}
+const middle = ts => ({ x: (ts[0].clientX + ts[1].clientX) / 2, y: (ts[0].clientY + ts[1].clientY) / 2, d: Math.hypot(ts[0].clientX - ts[1].clientX, ts[0].clientY - ts[1].clientY) });
+
+stage.addEventListener('touchstart', e => {
+  if (!touchMode) return;
+  e.preventDefault();
+  if (document.activeElement === touchKeys && e.touches.length === 1) { /* keep typing: the keyboard stays up */ }
+  if (e.touches.length === 1) {
+    endGesture();
+    const t = e.touches[0];
+    const g = gesture = { x: t.clientX, y: t.clientY, fx: 0, fy: 0, far: 0, button: -1, t0: performance.now(), timer: 0 };
+    pointAt(t);
+    g.timer = setTimeout(() => {              // held still: the right button goes down until the finger lifts
+      if (gesture === g && g.button < 0) { g.button = 2; touchButton(2, true); if (navigator.vibrate) navigator.vibrate(15); }
+    }, 450);
+  } else if (e.touches.length === 2) {
+    const t0 = gesture ? gesture.t0 : performance.now();
+    endGesture();
+    gesture = { two: true, ...middle(e.touches), far: 0, wheel: 0, button: -1, t0, timer: 0 };
+  }
+}, { passive: false });
+
+stage.addEventListener('touchmove', e => {
+  if (!touchMode || !gesture) return;
+  e.preventDefault();
+  const g = gesture;
+  if (g.two) {
+    if (e.touches.length < 2) return;
+    const m = middle(e.touches);
+    const pinch = m.d - g.d, slide = g.y - m.y;
+    const amount = Math.abs(pinch) > Math.abs(slide) ? pinch : -slide;
+    g.far += Math.abs(m.x - g.x) + Math.abs(m.y - g.y) + Math.abs(pinch);
+    g.wheel += amount * 4.8;
+    Object.assign(g, m);
+    const whole = Math.trunc(g.wheel / 120) * 120;   // in steps, like a wheel
+    if (whole) { g.wheel -= whole; wheelMsg.setInt16(1, clamp16(whole), true); wheelMsg.setInt16(3, 0, true); send(wheelMsg.buffer.slice(0)); }
+    return;
+  }
+  const t = e.touches[0];
+  const dx = t.clientX - g.x, dy = t.clientY - g.y;
+  g.x = t.clientX; g.y = t.clientY;
+  g.far += Math.abs(dx) + Math.abs(dy);
+  if (g.button < 0) {
+    if (g.far < 10) return;
+    clearTimeout(g.timer);
+    g.button = 0; touchButton(0, true);
+  }
+  g.fx += dx / view.scale; g.fy += dy / view.scale;
+  const mx = Math.trunc(g.fx), my = Math.trunc(g.fy);
+  if (!mx && !my) return;
+  g.fx -= mx; g.fy -= my;
+  moveMsg.setInt16(1, clamp16(mx), true);
+  moveMsg.setInt16(3, clamp16(my), true);
+  sendFast(moveMsg.buffer.slice(0));
+}, { passive: false });
+
+function touchDone(e) {
+  if (!touchMode || !gesture) return;
+  e.preventDefault();
+  if (e.touches.length) return;                // wait for the last finger
+  const g = gesture, quick = performance.now() - g.t0 < 400;
+  clearTimeout(g.timer);
+  gesture = null;
+  if (g.two) { if (g.far < 16 && quick) { touchButton(2, true); setTimeout(() => touchButton(2, false), 50); } return; }
+  if (g.button >= 0) { touchButton(g.button, false); return; }
+  touchButton(0, true); setTimeout(() => touchButton(0, false), 50);   // a tap
+}
+stage.addEventListener('touchend', touchDone, { passive: false });
+stage.addEventListener('touchcancel', e => { if (touchMode) { e.preventDefault(); endGesture(); } }, { passive: false });
+
+// The tablet's own on-screen keyboard types into a hidden field; what changes there is replayed as key presses.
+const CHAR_KEYS = { ' ': 'Space', '\n': 'Enter', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', '`': 'Backquote', ',': 'Comma', '.': 'Period', '/': 'Slash' };
+const SHIFTED = { '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5', '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0', '_': 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight', '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '~': 'Backquote', '<': 'Comma', '>': 'Period', '?': 'Slash' };
+function tapKey(code, shift) {
+  if (!SC[code]) return;
+  if (shift) sendKey('ShiftLeft', true);
+  sendKey(code, true); sendKey(code, false);
+  if (shift) sendKey('ShiftLeft', false);
+}
+function typeChar(ch) {
+  if (/[a-z]/.test(ch)) tapKey('Key' + ch.toUpperCase(), false);
+  else if (/[A-Z]/.test(ch)) tapKey('Key' + ch, true);
+  else if (/[0-9]/.test(ch)) tapKey('Digit' + ch, false);
+  else if (CHAR_KEYS[ch]) tapKey(CHAR_KEYS[ch], false);
+  else if (SHIFTED[ch]) tapKey(SHIFTED[ch], true);
+}
+const KEEP = '\u200b';                          // one invisible character stays in the field, so Backspace always has something to delete
+let typed = KEEP;
+touchKeys.value = KEEP;
+touchKeys.addEventListener('input', () => {
+  const now = touchKeys.value;
+  let same = 0;
+  while (same < typed.length && same < now.length && typed[same] === now[same]) same++;
+  for (let i = typed.length; i > same; i--) tapKey('Backspace', false);
+  for (const ch of now.slice(same)) typeChar(ch);
+  typed = now;
+  if (!now.startsWith(KEEP) || now.length > 60) { typed = touchKeys.value = KEEP; }
+});
+touchKeys.addEventListener('keydown', e => {
+  if (!SC[e.code] && e.key === 'Enter') { e.preventDefault(); tapKey('Enter', false); }
+});
+$('touchKb').addEventListener('click', () => { if (document.activeElement === touchKeys) touchKeys.blur(); else { touchKeys.focus(); touchKeys.setSelectionRange(typed.length, typed.length); } });
+$('touchEsc').addEventListener('click', () => tapKey('Escape', false));
+$('touchMenu').addEventListener('click', () => setTouchMode(false));
 
 $('resume').addEventListener('click', capture);
 $('back').addEventListener('click', () => { send('{"t":"stop"}'); leaveGame(); });

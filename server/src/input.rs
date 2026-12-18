@@ -112,6 +112,20 @@ pub fn mouse_move(dx: i32, dy: i32) {
     send_mouse(dx, dy, MOUSEEVENTF_MOVE, 0);
 }
 
+/// Puts the pointer on a spot of the game's picture (a finger touched there on a tablet).
+pub fn mouse_to(target: isize, x: i32, y: i32) {
+    unsafe {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd(target), &mut client).is_err() {
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(hwnd(target), &mut origin);
+        let _ = SetCursorPos(origin.x + x.clamp(0, (client.right - 1).max(0)), origin.y + y.clamp(0, (client.bottom - 1).max(0)));
+    }
+    send_mouse(0, 0, MOUSEEVENTF_MOVE, 0); // so the game notices at once
+}
+
 pub fn mouse_button(button: u8, down: bool) {
     {
         let mut held = HELD.lock().unwrap();

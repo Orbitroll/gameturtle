@@ -14,6 +14,13 @@
   <canvas id="cursor" width="1" height="1"></canvas>
 </div>
 <div id="hud"></div>
+<!-- Shown while playing by touch (tablet or phone) -->
+<div id="touchBar" class="hidden">
+  <button id="touchKb">Keyboard</button>
+  <button id="touchEsc">Esc</button>
+  <button id="touchMenu">Menu</button>
+</div>
+<input id="touchKeys" type="text" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1">
 <div id="toast"></div>
 
 <!-- Game library: the first thing you see -->
@@ -39,7 +46,7 @@
       <button class="ghost" id="pauseSettings">Settings</button>
       <button class="ghost" id="back">Back to games</button>
     </div>
-    <p class="hint">While playing: hold <kbd>Esc</kbd> for two seconds, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>, to open this menu. The game keeps running on your PC.</p>
+    <p class="hint" id="pauseHint">While playing: hold <kbd>Esc</kbd> for two seconds, or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Q</kbd>, to open this menu. The game keeps running on your PC.</p>
   </div>
 </div>
 

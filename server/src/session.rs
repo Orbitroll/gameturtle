@@ -539,6 +539,7 @@ fn on_binary(shared: &Shared, m: &[u8]) {
         2 if m.len() >= 3 => input::mouse_button(m[1], m[2] != 0),
         3 if m.len() >= 5 => input::wheel(i16_at(1), i16_at(3)),
         4 if m.len() >= 4 => input::key(u16::from_le_bytes([m[1], m[2]]), m[3] != 0),
+        7 if m.len() >= 5 => input::mouse_to(target, u16::from_le_bytes([m[1], m[2]]) as i32, u16::from_le_bytes([m[3], m[4]]) as i32),
         _ => {}
     }
 }
