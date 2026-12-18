@@ -58,7 +58,8 @@ async function pickCodec() {
 const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadFormats') || '[]'));   // formats this device failed to show
 // iPad and iPhone browsers: their UDP path delivered a broken, frozen picture (seen 2026-12-18), so they use the WebSocket.
 // Told by the device, not by what the browser can do: an iPad app that adds mouse capture is still an iPad.
-const appleTouch = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Any Apple browser engine counts (an iPad app may call itself a Mac): everything that is WebKit and not Chrome's own engine.
+const appleTouch = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent));
 let pictureTimer = 0, gotPicture = false, udpBlocked = appleTouch, decoderErrors = 0;
 
 function watchForPicture() {
@@ -285,6 +286,7 @@ setInterval(() => {
 }, 1000);
 
 function onText(m) {
+  if (m.t === 'games' && !onText.told) { onText.told = true; report('browser: ' + navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150) + ' | capture ' + (stage.requestPointerLock ? 'yes' : 'no') + ', UDP ' + (udpBlocked ? 'off' : 'on')); }
   if (m.t === 'taken') { takenElsewhere(); return; }
   if (m.t === 'games') {
     renderGames(m.list);
