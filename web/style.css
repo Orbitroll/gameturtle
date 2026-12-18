@@ -70,3 +70,6 @@ button.ghost:hover { background: rgba(255, 255, 255, .11); }
 .game img.icon { position: absolute; right: 16px; top: 14px; width: 42%; max-width: 112px; aspect-ratio: 1; object-fit: contain; filter: drop-shadow(0 6px 14px rgba(0, 0, 0, .45)); }
 .game.has-cover .letter, .game.has-icon .letter { display: none; }
 input[type=range] { width: 100%; }
+/* Nothing on the page can be selected: a right click on iPad selected text and opened the browser's Copy / Search menu. */
+html, body, body * { -webkit-user-select: none; user-select: none; }
+input, select, textarea { -webkit-user-select: auto; user-select: auto; }

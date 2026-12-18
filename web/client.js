@@ -687,6 +687,11 @@ stage.addEventListener('mouseup', e => onButton(e, false));
 // The right button belongs to the game: no browser menu, on any element and before anything else sees it.
 for (const type of ['contextmenu', 'auxclick']) document.addEventListener(type, e => { if (playing || (e.target.closest && e.target.closest('#stage'))) e.preventDefault(); }, { capture: true });
 stage.addEventListener('pointerdown', e => { if (captured && e.button === 2) e.preventDefault(); });
+document.addEventListener('selectionchange', () => {   // and should something get selected anyway, drop it at once
+  const sel = getSelection();
+  if (playing && captured && sel && !sel.isCollapsed) sel.removeAllRanges();
+});
+document.addEventListener('selectstart', e => { if (playing && captured) e.preventDefault(); });
 
 const wheelMsg = new DataView(new ArrayBuffer(5));
 wheelMsg.setUint8(0, 3);
@@ -830,6 +835,7 @@ if (navigator.maxTouchPoints > 0) $('pauseHint').textContent = 'By touch: tap to
 
 function setTouchMode(on) {
   if (on && !touchMode) {
+    report('browser: ' + navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150));
     report(`playing without mouse capture: capture ${stage.requestPointerLock ? 'refused' : 'does not exist in this browser'}, touch points ${navigator.maxTouchPoints}, mouse present ${matchMedia('(any-pointer: fine)').matches}`);
     setTimeout(() => report('input seen: ' + (Object.entries(seen).map(([k, v]) => k + ' ' + v).join(', ') || 'none')), 15000);
   }
