@@ -56,7 +56,9 @@ async function pickCodec() {
 // ------------------------------------------------------------------ no picture: recover without the player's help
 // If no picture shows within a few seconds, first drop the UDP fast path, then try the next video format.
 const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadFormats') || '[]'));   // formats this device failed to show
-let pictureTimer = 0, gotPicture = false, udpBlocked = false, decoderErrors = 0;
+// iPad and iPhone browsers: their UDP path delivered a broken, frozen picture (seen 2026-12-18), so they use the WebSocket.
+const appleTouch = navigator.maxTouchPoints > 0 && !stage.requestPointerLock;
+let pictureTimer = 0, gotPicture = false, udpBlocked = appleTouch, decoderErrors = 0;
 
 function watchForPicture() {
   clearTimeout(pictureTimer);
@@ -224,7 +226,7 @@ function onDatagram(d) {
     if (id > newestId) newestId = id;
     if (partial.size > 96) for (const k of partial.keys()) { if (k + 64 < newestId) partial.delete(k); }
   }
-  const body = d.subarray(13);
+  const body = d.slice(13);                    // a copy: the browser may reuse the packet it handed over
   if (kind === 1) {
     if (index >= m.count || m.chunks[index]) return;
     m.chunks[index] = body;
@@ -633,7 +635,7 @@ moveMsg.setUint8(0, 1);
 const clamp16 = v => Math.max(-32768, Math.min(32767, v));
 function onMove(e) {
   if (!captured || e.pointerType === 'touch') return;
-  if (touchMode) { mouseWithoutCapture(e); return; }
+  if (touchMode) return;                       // handled as pointer events below
   const dx = Math.round(e.movementX), dy = Math.round(e.movementY);
   if (dx === 0 && dy === 0) return;
   moveMsg.setInt16(1, clamp16(dx), true);
@@ -645,8 +647,19 @@ stage.addEventListener('onpointerrawupdate' in stage ? 'pointerrawupdate' : 'mou
 
 // A mouse on a device that cannot capture it (iPad): the pointer follows the mouse's place on the picture, and while
 // a button is held its movement is sent as movement, which is what a game reads to turn the camera.
-const loose = { x: 0, y: 0, fx: 0, fy: 0 };
+const loose = { x: 0, y: 0, fx: 0, fy: 0, buttons: 0 };
+const seen = {};                               // which input events arrive here, told to the PC log once
+for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointercancel']) stage.addEventListener(type, e => mouseWithoutCapture(e));
 function mouseWithoutCapture(e) {
+  if (!touchMode || e.pointerType !== 'mouse') return;
+  e.preventDefault();
+  seen[e.type] = (seen[e.type] || 0) + 1;
+  // Buttons are read from every event, so a press is never missed whichever event the browser reports it in.
+  for (const [bit, b] of [[1, 0], [2, 2], [4, 1]]) {
+    if ((e.buttons & bit) !== (loose.buttons & bit)) touchButton(b, !!(e.buttons & bit));
+  }
+  loose.buttons = e.buttons;
+  if (e.type === 'pointerdown') { try { stage.setPointerCapture(e.pointerId); } catch { /* optional */ } loose.x = e.clientX; loose.y = e.clientY; pointAt(e); return; }
   const dx = e.clientX - loose.x, dy = e.clientY - loose.y;
   loose.x = e.clientX; loose.y = e.clientY;
   if (!e.buttons) { loose.fx = loose.fy = 0; pointAt(e); return; }
@@ -662,7 +675,7 @@ function mouseWithoutCapture(e) {
 const btnMsg = new Uint8Array(3);
 btnMsg[0] = 2;
 function onButton(e, down) {
-  if (!captured) return;
+  if (!captured || touchMode) return;
   e.preventDefault();
   if (e.button > 4) return;
   btnMsg[1] = e.button === 1 ? 1 : e.button === 2 ? 2 : e.button;   // 0 left, 1 middle, 2 right, 3 back, 4 forward
@@ -816,6 +829,10 @@ const touchBar = $('touchBar'), touchKeys = $('touchKeys');
 if (navigator.maxTouchPoints > 0) $('pauseHint').textContent = 'By touch: tap to click, drag to drag with the left button, hold then drag for the right button, tap with two fingers for a right click, move two fingers or pinch for the mouse wheel. The game keeps running on your PC.';
 
 function setTouchMode(on) {
+  if (on && !touchMode) {
+    report(`playing without mouse capture: capture ${stage.requestPointerLock ? 'refused' : 'does not exist in this browser'}, touch points ${navigator.maxTouchPoints}, mouse present ${matchMedia('(any-pointer: fine)').matches}`);
+    setTimeout(() => report('input seen: ' + (Object.entries(seen).map(([k, v]) => k + ' ' + v).join(', ') || 'none')), 15000);
+  }
   touchMode = on;
   captured = on;
   touchBar.classList.toggle('hidden', !on);
@@ -842,6 +859,7 @@ const middle = ts => ({ x: (ts[0].clientX + ts[1].clientX) / 2, y: (ts[0].client
 
 stage.addEventListener('touchstart', e => {
   if (!touchMode) return;
+  seen.touchstart = (seen.touchstart || 0) + 1;
   e.preventDefault();
   if (document.activeElement === touchKeys && e.touches.length === 1) { /* keep typing: the keyboard stays up */ }
   if (e.touches.length === 1) {

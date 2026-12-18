@@ -14,9 +14,10 @@ struct Held {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     last_focus_try: Option<Instant>,
+    last_focus_note: Option<Instant>,
 }
 
-static HELD: Mutex<Held> = Mutex::new(Held { keys: BTreeSet::new(), buttons: BTreeSet::new(), last_focus_try: None });
+static HELD: Mutex<Held> = Mutex::new(Held { keys: BTreeSet::new(), buttons: BTreeSet::new(), last_focus_try: None, last_focus_note: None });
 
 fn hwnd(h: isize) -> HWND {
     HWND(h as *mut c_void)
@@ -104,6 +105,29 @@ pub fn game_has_focus(target: isize) -> bool {
         send_key(0x38, true);
         send_key(0x38, false);
         let _ = SetForegroundWindow(hwnd(target));
+        if GetForegroundWindow().0 as isize != target {
+            // Something holds on to the front (a notification popup did): join its input queue, which lets us take over.
+            use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+            let (me, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(fg, None));
+            if other != 0 && other != me {
+                let _ = AttachThreadInput(me, other, true);
+                let _ = BringWindowToTop(hwnd(target));
+                let _ = SetForegroundWindow(hwnd(target));
+                let _ = SetFocus(hwnd(target));
+                let _ = AttachThreadInput(me, other, false);
+            }
+        }
+        let now = GetForegroundWindow();
+        if now.0 as isize == target {
+            return true;
+        }
+        let mut held = HELD.lock().unwrap();
+        if held.last_focus_note.map_or(true, |t| t.elapsed().as_secs() >= 10) {
+            held.last_focus_note = Some(Instant::now());
+            let mut title = [0u16; 128];
+            let n = GetWindowTextW(now, &mut title).max(0) as usize;
+            println!("[{}]   input is held back: the game is not in front, \"{}\" is", crate::clock(), String::from_utf16_lossy(&title[..n]));
+        }
         false
     }
 }
@@ -124,6 +148,18 @@ pub fn mouse_to(target: isize, x: i32, y: i32) {
         let _ = SetCursorPos(origin.x + x.clamp(0, (client.right - 1).max(0)), origin.y + y.clamp(0, (client.bottom - 1).max(0)));
     }
     send_mouse(0, 0, MOUSEEVENTF_MOVE, 0); // so the game notices at once
+}
+
+/// True when the pointer is on the game's own window, with nothing else on top of it at that spot.
+pub fn pointer_on_game(target: isize) -> bool {
+    unsafe {
+        let mut at = POINT::default();
+        if GetCursorPos(&mut at).is_err() {
+            return false;
+        }
+        let under = GetAncestor(WindowFromPoint(at), GA_ROOT);
+        under.0 as isize == target || (!under.0.is_null() && window_pid(under) == window_pid(hwnd(target)))
+    }
 }
 
 pub fn mouse_button(button: u8, down: bool) {

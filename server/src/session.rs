@@ -531,7 +531,20 @@ fn on_binary(shared: &Shared, m: &[u8]) {
         return;
     }
     let target = shared.target.load(Ordering::Relaxed);
-    if target == 0 || !input::game_has_focus(target) {
+    if target == 0 {
+        return;
+    }
+    if !input::game_has_focus(target) {
+        // Something else is in front (a notification popup held on to it once, and would not give way). The mouse
+        // may still move, and click or scroll where the game's window is under it: that click brings the game to
+        // the front, exactly as it would at the PC. Keys wait until then, so nothing is typed into another program.
+        match m[0] {
+            1 if m.len() >= 5 => input::mouse_move(i16_at(1), i16_at(3)),
+            7 if m.len() >= 5 => input::mouse_to(target, u16::from_le_bytes([m[1], m[2]]) as i32, u16::from_le_bytes([m[3], m[4]]) as i32),
+            2 if m.len() >= 3 && (m[2] == 0 || input::pointer_on_game(target)) => input::mouse_button(m[1], m[2] != 0),
+            3 if m.len() >= 5 && input::pointer_on_game(target) => input::wheel(i16_at(1), i16_at(3)),
+            _ => {}
+        }
         return; // input only ever goes to the game
     }
     match m[0] {
