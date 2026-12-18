@@ -57,7 +57,8 @@ async function pickCodec() {
 // If no picture shows within a few seconds, first drop the UDP fast path, then try the next video format.
 const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadFormats') || '[]'));   // formats this device failed to show
 // iPad and iPhone browsers: their UDP path delivered a broken, frozen picture (seen 2026-12-18), so they use the WebSocket.
-const appleTouch = navigator.maxTouchPoints > 0 && !stage.requestPointerLock;
+// Told by the device, not by what the browser can do: an iPad app that adds mouse capture is still an iPad.
+const appleTouch = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 let pictureTimer = 0, gotPicture = false, udpBlocked = appleTouch, decoderErrors = 0;
 
 function watchForPicture() {
