@@ -671,7 +671,9 @@ function onButton(e, down) {
 }
 stage.addEventListener('mousedown', e => onButton(e, true));
 stage.addEventListener('mouseup', e => onButton(e, false));
-addEventListener('contextmenu', e => e.preventDefault());
+// The right button belongs to the game: no browser menu, on any element and before anything else sees it.
+for (const type of ['contextmenu', 'auxclick']) document.addEventListener(type, e => { if (playing || (e.target.closest && e.target.closest('#stage'))) e.preventDefault(); }, { capture: true });
+stage.addEventListener('pointerdown', e => { if (captured && e.button === 2) e.preventDefault(); });
 
 const wheelMsg = new DataView(new ArrayBuffer(5));
 wheelMsg.setUint8(0, 3);
