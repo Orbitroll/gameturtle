@@ -112,7 +112,10 @@ fn verify_password(password: &str, stored: &str) -> bool {
 
 #[derive(Default)]
 struct Guard {
-    sessions: HashMap<String, Instant>,
+    /// Signed-in browsers: a hash of the cookie's value and when it ends (seconds since 1970). Kept in a file, so a
+    /// restart of the server does not sign anyone out; only hashes are stored, so the file cannot be used as a cookie.
+    sessions: HashMap<String, u64>,
+    file: Option<PathBuf>,
     failures: HashMap<String, (u32, Option<Instant>)>,
     recent_failures: VecDeque<Instant>,
     global_lock: Option<Instant>,
@@ -146,15 +149,46 @@ impl Guard {
         }
     }
 
+    fn load(file: PathBuf) -> Guard {
+        let sessions: HashMap<String, u64> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let now = unix_now();
+        Guard { sessions: sessions.into_iter().filter(|(_, exp)| *exp > now).collect(), file: Some(file), ..Default::default() }
+    }
+
+    fn save(&self) {
+        if let Some(file) = &self.file {
+            let _ = std::fs::write(file, serde_json::to_string(&self.sessions).unwrap_or_default());
+        }
+    }
+
+    fn key(token: &str) -> String {
+        STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()))
+    }
+
+    fn has(&self, token: &str) -> bool {
+        self.sessions.get(&Self::key(token)).is_some_and(|exp| *exp > unix_now())
+    }
+
+    fn end_session(&mut self, token: &str) {
+        if self.sessions.remove(&Self::key(token)).is_some() {
+            self.save();
+        }
+    }
+
     fn new_session(&mut self) -> String {
-        let now = Instant::now();
+        let now = unix_now();
         self.sessions.retain(|_, exp| *exp > now);
         let mut raw = [0u8; 32];
         SystemRandom::new().fill(&mut raw).unwrap();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-        self.sessions.insert(token.clone(), now + Duration::from_secs(SESSION_HOURS * 3600));
+        self.sessions.insert(Self::key(&token), now + SESSION_HOURS * 3600);
+        self.save();
         token
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- web server
@@ -190,7 +224,7 @@ fn cookie(headers: &HeaderMap) -> Option<String> {
 }
 
 fn signed_in(web: &Web, headers: &HeaderMap) -> bool {
-    cookie(headers).is_some_and(|t| web.app.guard.lock().unwrap().sessions.get(&t).is_some_and(|exp| *exp > Instant::now()))
+    cookie(headers).is_some_and(|t| web.app.guard.lock().unwrap().has(&t))
 }
 
 /// The request must come from our own page (stops other websites driving the socket or the sign-in).
@@ -287,7 +321,7 @@ async fn login(State(web): State<Web>, ConnectInfo(addr): ConnectInfo<SocketAddr
 async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
     if same_origin(&headers) {
         if let Some(t) = cookie(&headers) {
-            web.app.guard.lock().unwrap().sessions.remove(&t);
+            web.app.guard.lock().unwrap().end_session(&t);
         }
     }
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("{COOKIE}=; Path=/; Max-Age=0"))]).into_response()
@@ -462,8 +496,9 @@ async fn serve(cfg: Config, data: PathBuf) -> Result<(), String> {
     stop_signal(cfg.port)?;
     let files = cert_files(&cfg, &data)?;
     let tls = RustlsConfig::from_config(tls_config(&files.cert, &files.key)?);
-    let app = Arc::new(App { max_bitrate: cfg.max_bitrate_kbps, config: cfg.clone(), guard: Mutex::new(Guard::default()), active: Mutex::new(None), udp_tokens: Mutex::new(HashMap::new()), udp_ready: std::sync::atomic::AtomicBool::new(false), art: Mutex::new(HashMap::new()) });
+    let app = Arc::new(App { max_bitrate: cfg.max_bitrate_kbps, config: cfg.clone(), guard: Mutex::new(Guard::load(data.join("sessions.json"))), active: Mutex::new(None), udp_tokens: Mutex::new(HashMap::new()), udp_ready: std::sync::atomic::AtomicBool::new(false), art: Mutex::new(HashMap::new()) });
 
+    monitors::show_popups(true);
     let games = app.games();
     println!("Games found: {}", if games.is_empty() { "none".to_string() } else { games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ") });
     println!("Certificate: {}", if files.lets_encrypt { "Let's Encrypt" } else if cfg.cert_pem_path.is_some() { "your own files" } else { "self-signed (browsers will warn)" });

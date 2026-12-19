@@ -19,7 +19,7 @@ const settings = Object.assign({ codec: 'auto', fps: 60, bitrate: 20000, size: 0
 
 let ws = null, decoder = null, streamCfg = null, waitingKey = true, failedConnects = 0;
 let captured = false;
-let decodeCap = 0;                             // largest picture height this device's decoder managed, 0 = no limit known
+let decodeCap = +localStorage.getItem('pfoDecodeCap') || 0;                             // largest picture height this device's decoder managed, 0 = no limit known
 let playing = null;                            // { id, name } once a game was chosen
 let audioCtx = null, audioNode = null, audioRate = 48000;
 let clockOffset = 0, bestRtt = Infinity, rtt = 0;
@@ -59,8 +59,31 @@ const badCodecs = new Set(JSON.parse(localStorage.getItem('pfoBadFormats') || '[
 // iPad and iPhone browsers: their UDP path delivered a broken, frozen picture (seen 2026-12-18), so they use the WebSocket.
 // Told by the device, not by what the browser can do: an iPad app that adds mouse capture is still an iPad.
 // Any Apple browser engine counts (an iPad app may call itself a Mac): everything that is WebKit and not Chrome's own engine.
-const appleTouch = /iPad|iPhone|iPod/.test(navigator.userAgent) || (/AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent));
-let pictureTimer = 0, gotPicture = false, udpBlocked = appleTouch, decoderErrors = 0;
+// The name a browser gives itself cannot be trusted (an iPad app called itself Chrome on a Mac, 2026-12-18), so it is
+// also told by what only Apple's engine has: the touch-callout style (iPhone and iPad only) and gesture events.
+const appleTouch = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  || (/AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent))
+  || (window.CSS && CSS.supports && CSS.supports('-webkit-touch-callout', 'none'))
+  || ('GestureEvent' in window);
+// That iPad's decoder failed above 1080p, so these devices start limited to 1080p (a size picked in the settings still wins).
+if (appleTouch && navigator.maxTouchPoints > 0 && !decodeCap) decodeCap = 1080;
+// A device whose UDP path gave no picture skips it for a day instead of losing four seconds at every start.
+const UDP_BLOCK_MS = 24 * 3600 * 1000;
+let pictureTimer = 0, gotPicture = false, decoderErrors = 0;
+let udpBlocked = appleTouch || Date.now() - (+localStorage.getItem('pfoNoUdp') || 0) < UDP_BLOCK_MS;
+function blockUdp() { udpBlocked = true; localStorage.setItem('pfoNoUdp', String(Date.now())); }
+const goodCodecs = new Set();                  // formats that showed a picture since the page was opened
+let restarts = 0, errorTimes = [];
+
+// Ask the PC to start the stream again from nothing, with the same format.
+async function restartStream() {
+  if (!playing) return;
+  clearTimeout(pictureTimer);
+  streamCfg = null;
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  send(JSON.stringify({ t: 'play', id: playing.id, ...(await streamSettings()) }));
+  pictureTimer = setTimeout(noPicture, 8000);
+}
 
 function watchForPicture() {
   clearTimeout(pictureTimer);
@@ -72,10 +95,17 @@ function noPicture() {
   if (!playing || gotPicture) return;
   if (wt && !decoderErrors) {
     report('no picture for 4 s over UDP: going back to the WebSocket');
-    udpBlocked = true;
+    blockUdp();
     closeUdp();
     wakeStream();
     pictureTimer = setTimeout(noPicture, 4000);
+    return;
+  }
+  // A format that already worked here is not given up after one silent spell: start the stream again first.
+  if (streamCfg && goodCodecs.has(streamCfg.codec) && restarts < 2) {
+    restarts++;
+    report(`no picture with ${streamCfg.codec}, which worked before: starting the stream again`);
+    restartStream();
     return;
   }
   tryNextCodec();
@@ -286,7 +316,7 @@ setInterval(() => {
 }, 1000);
 
 function onText(m) {
-  if (m.t === 'games' && !onText.told) { onText.told = true; report('browser: ' + navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150) + ' | capture ' + (stage.requestPointerLock ? 'yes' : 'no') + ', UDP ' + (udpBlocked ? 'off' : 'on')); }
+  if (m.t === 'games' && !onText.told) { onText.told = true; report(navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 150) + ' | capture ' + (stage.requestPointerLock ? 'yes' : 'no') + ', UDP ' + (udpBlocked ? 'off' : 'on') + (appleTouch ? ', Apple engine' : '') + (decodeCap ? ', at most ' + decodeCap + 'p' : '')); }
   if (m.t === 'taken') { takenElsewhere(); return; }
   if (m.t === 'games') {
     renderGames(m.list);
@@ -335,7 +365,7 @@ function checkStream(m) {
     silent = 0;
     if (wt) {
       report('the PC is sending but nothing arrives over UDP: going back to the WebSocket');
-      udpBlocked = true;
+      blockUdp();
       closeUdp();
       wakeStream();
     } else {
@@ -367,10 +397,21 @@ async function configureDecoder() {
       if (decoder === d && gotPicture && cfg.height > 1080 && !decodeCap && !settings.size) {
         // This device showed the picture until it grew: its decoder cannot take the larger size. Stay at 1080p.
         decodeCap = 1080;
+        localStorage.setItem('pfoDecodeCap', '1080');
         report('the decoder fails above 1080p: keeping the picture at 1080p');
         streamSettings().then(c => send(JSON.stringify({ t: 'set', ...c })));
       }
-      if (decoder === d && !gotPicture && ++decoderErrors >= 3) { clearTimeout(pictureTimer); tryNextCodec(); return; }
+      if (decoder === d && !gotPicture && ++decoderErrors >= 3 && !goodCodecs.has(cfg.codec)) { clearTimeout(pictureTimer); tryNextCodec(); return; }
+      // Failing again and again: a new decoder alone does not help, so the whole stream is started again.
+      const now = performance.now();
+      errorTimes = errorTimes.filter(t => now - t < 10000);
+      errorTimes.push(now);
+      if (decoder === d && errorTimes.length >= 3 && restarts < 2) {
+        errorTimes = []; restarts++;
+        report('the decoder keeps failing: starting the stream again');
+        restartStream();
+        return;
+      }
       if (decoder === d) setTimeout(() => { if (decoder === d) configureDecoder(); }, 200);
     },
   });
@@ -534,6 +575,7 @@ function onFrame(frame) {
   if (hdrWriter) hdrWriter.write(frame).catch(() => frame.close());   // the video element takes the frame over
   else ctx2d.drawImage(frame, 0, 0);
   if (toast.style.display !== 'none' && performance.now() > attentionUntil) showToast('');
+  if (!gotPicture) { if (streamCfg) goodCodecs.add(streamCfg.codec); setTimeout(() => { if (gotPicture) restarts = 0; }, 15000); }
   gotPicture = true; decoderErrors = 0; shownVideo++;
   const m = pending.get(ts);
   if (!hdrWriter) frame.close();

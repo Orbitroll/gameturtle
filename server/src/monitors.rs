@@ -182,6 +182,35 @@ pub fn restore_now() {
     if OFF.swap(false, Ordering::SeqCst) {
         apply(false);
     }
+    quiet(false);
+}
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// While a game is streamed, Windows' notification pop-ups stay away: one of them took the keyboard from the game
+/// (2026-12-18) and would not give it back. Windows' own switches for this only work after signing out, so the
+/// window the pop-ups are drawn in is hidden instead, and shown again when the stream ends (tested 2026-12-19: hidden,
+/// no pop-up appears; shown again, they are back). The notifications themselves still arrive in the notification centre.
+pub fn quiet(on: bool) {
+    if QUIET.swap(on, Ordering::SeqCst) != on {
+        show_popups(!on);
+    }
+}
+
+/// Also called when the server starts, so pop-ups come back if it was ever ended in the middle of a stream.
+pub fn show_popups(show: bool) {
+    unsafe {
+        let mut window = HWND::default();
+        while let Ok(next) = FindWindowExW(HWND::default(), window, w!("Windows.UI.Core.CoreWindow"), w!("New notification")) {
+            if next.is_invalid() {
+                break;
+            }
+            window = next;
+            if IsWindowVisible(window).as_bool() != show {
+                let _ = ShowWindow(window, if show { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
 }
 
 /// For each monitor: its name, whether it answers the power command, and what it says about it.

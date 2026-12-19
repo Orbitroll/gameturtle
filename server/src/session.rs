@@ -320,6 +320,7 @@ impl Shared {
 
         input::game_has_focus(hwnd); // bring the game to the front (restores it if minimised)
         monitors::set_off(settings.screens_off);
+        monitors::quiet(true);
 
         let sink = Box::new(Sink { out: self.out.clone(), link: self.link.clone(), flow, ctl: ctl.clone(), codec: settings.codec, fps: settings.fps });
         let video_ctl = ctl.clone();
@@ -363,7 +364,7 @@ async fn play(shared: Arc<Shared>, game: Game, generation: u64) {
         send_json(&shared.out, json!({"t": "state", "s": "starting", "name": game.name}));
         println!("[{}] starting {}", crate::clock(), game.name);
         if let Err(e) = game.launch() {
-            monitors::set_off(false);
+            monitors::set_off(false); monitors::quiet(false);
             send_json(&shared.out, json!({"t": "state", "s": "error", "msg": e}));
             return;
         }
@@ -428,7 +429,7 @@ async fn play(shared: Arc<Shared>, game: Game, generation: u64) {
         }
     }
     let Some((mut hwnd, pid)) = found else {
-        monitors::set_off(false);
+        monitors::set_off(false); monitors::quiet(false);
         send_json(&shared.out, json!({"t": "state", "s": "error", "msg": format!("{} did not open a window. Its launcher may need attention on the PC (sign-in or an update).", game.name)}));
         return;
     };
@@ -451,7 +452,7 @@ async fn play(shared: Arc<Shared>, game: Game, generation: u64) {
                 if missing >= 3 {
                     println!("[{}] {} closed", crate::clock(), game.name);
                     shared.stop_stream();
-                    monitors::set_off(false);
+                    monitors::set_off(false); monitors::quiet(false);
                     send_json(&shared.out, json!({"t": "ended"}));
                     return;
                 }
@@ -718,7 +719,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, from: String) {
                     "stop" => {
                         shared.generation.fetch_add(1, Ordering::Relaxed);
                         tokio::task::block_in_place(|| shared.stop_stream());
-                        monitors::set_off(false);
+                        monitors::set_off(false); monitors::quiet(false);
                         send_json(&out, games_json(&app));
                     }
                     _ => {}
@@ -734,7 +735,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, from: String) {
     shared.closed.store(true, Ordering::Relaxed);
     shared.generation.fetch_add(1, Ordering::Relaxed);
     tokio::task::block_in_place(|| shared.stop_stream());
-    monitors::set_off(false);
+    monitors::set_off(false); monitors::quiet(false);
     stats.abort();
     sender.abort();
     let _ = tokio::task::spawn_blocking(move || cursor.join()).await;
