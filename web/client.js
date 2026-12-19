@@ -347,6 +347,7 @@ function onText(m) {
     if (rtt <= bestRtt) { bestRtt = rtt; clockOffset = m.h - (m.c + rtt / 2); }
   } else if (m.t === 'stat') {
     st.host = m;
+    $('netMark').style.display = m.slow && playing ? 'block' : 'none';   // shown only while the connection is the problem
     // Remember the bitrate this connection settled on, so the next game starts there instead of too high.
     if (gotPicture && m.target && ++statCount % 10 === 0) localStorage.setItem('pfoLastBitrate', String(m.target));
     checkStream(m);
@@ -840,6 +841,7 @@ function showLibrary() {
 }
 
 function leaveGame() {
+  $('netMark').style.display = 'none';
   if (touchMode) setTouchMode(false);
   if (document.pointerLockElement) document.exitPointerLock();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});

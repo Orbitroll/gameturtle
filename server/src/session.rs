@@ -95,7 +95,30 @@ struct Flow {
     frames: u32,
     dropped: u32,
     encode_us: u64,
+    /// The size of each recent frame.
+    sizes: [u32; 1024],
+    /// Acknowledgements in a row that came back more than 100 ms late: the connection dropped suddenly.
+    sudden: u32,
+    /// Since the first of those late acknowledgements: when it came, and the bytes acknowledged after it. While the
+    /// line is backed up, frames come out of it exactly as fast as it carries them, so this is its real speed.
+    late_from: f64,
+    late_bytes: u64,
+    prev_ack_at: f64,
+    /// After the bitrate came down: the last frame sent at the old one, and when it was acknowledged. Until then,
+    /// and for frames sent before then, lateness is the old queue emptying and says nothing about the new bitrate.
+    settle_seq: u32,
+    settled_at: f64,
+    /// At a low bitrate every second picture is left out, so each one sent gets twice the data and stays sharp.
+    half_rate: bool,
+    last_frame: f64,
+    skip_run: u32,
+    /// Until when the browser shows its "weak connection" mark.
+    slow_until: f64,
 }
+
+/// Below the first bitrate (kbit/s) a 60 fps stream sends 30 pictures a second; above the second it is back to 60.
+const HALF_RATE_BELOW: u32 = 3000;
+const FULL_RATE_ABOVE: u32 = 4000;
 
 impl Flow {
     /// `carry` is the bitrate of the stream this one replaces (the same connection), if any.
@@ -112,6 +135,7 @@ impl Flow {
             seq: 0, last_ack: 0, dropping: false, need_key: true, send_times: [0.0; 1024], arrived: [false; 1024], counted: 0, tick_seq: 0,
             min_rtt: f64::MAX, min_rtt_next: f64::MAX, min_rtt_rotate: 0.0, delay: 0.0, last_decrease: 0.0, last_increase: 0.0, height_changed: now_ms(),
             bitrate: start, settings, bytes: 0, frames: 0, dropped: 0, encode_us: 0,
+            sizes: [0; 1024], sudden: 0, late_from: 0.0, late_bytes: 0, prev_ack_at: 0.0, settle_seq: 0, settled_at: 0.0, half_rate: false, last_frame: 0.0, skip_run: 0, slow_until: 0.0,
         }
     }
 
@@ -122,7 +146,16 @@ impl Flow {
 
     fn set_bitrate(&mut self, kbps: u32, ctl: &Ctl) {
         self.bitrate = kbps.clamp(MIN_BITRATE, self.settings.max_bitrate.max(MIN_BITRATE));
-        ctl.bitrate_kbps.store(self.bitrate, Ordering::Relaxed);
+        if self.settings.adaptive && self.settings.fps > 30 {
+            if self.bitrate < HALF_RATE_BELOW {
+                self.half_rate = true;
+            } else if self.bitrate > FULL_RATE_ABOVE {
+                self.half_rate = false;
+            }
+        }
+        // The encoder shares the bitrate out over the pictures it expects; with half of them left out it is told
+        // twice the figure, so the stream still comes to the real one.
+        ctl.bitrate_kbps.store(if self.half_rate { self.bitrate * 2 } else { self.bitrate }, Ordering::Relaxed);
         if self.settings.max_height != 0 {
             return; // the player chose a size
         }
@@ -140,6 +173,28 @@ impl Flow {
         }
     }
 
+    /// Asked before each picture is encoded: false leaves it out.
+    fn ready(&mut self) -> bool {
+        let now = now_ms();
+        if self.half_rate && now - self.last_frame < 1000.0 / 30.0 - 3.0 {
+            return false;
+        }
+        // The oldest frame not yet acknowledged is over 100 ms later than the connection's usual round trip: it is
+        // behind. Leaving pictures out now keeps what is shown fresh; sending them would only add to the queue.
+        // (Now and then one still goes out, so acknowledgements keep coming and a lost frame cannot hold this up.)
+        if !self.dropping && !self.need_key && self.seq != self.last_ack {
+            let late = now - self.send_times[(self.last_ack.wrapping_add(1) & 1023) as usize] - if self.min_rtt < 1e6 { self.min_rtt } else { 0.0 };
+            if late > 100.0 && self.skip_run < 12 {
+                self.skip_run += 1;
+                self.dropped += 1;
+                self.slow_until = now + 3000.0;
+                return false;
+            }
+        }
+        self.skip_run = 0;
+        true
+    }
+
     /// Once a second: the share of frames sent over a second ago that never arrived. Lowers the bitrate when it is high.
     fn check_loss(&mut self, ctl: Option<&Ctl>) -> f64 {
         let (from, total) = (self.counted, self.tick_seq.wrapping_sub(self.counted));
@@ -154,6 +209,8 @@ impl Flow {
             if loss > 0.08 {
                 self.set_bitrate((self.bitrate as f64 * 0.7) as u32, ctl);
                 self.last_decrease = now_ms();
+                (self.settle_seq, self.settled_at) = (self.seq, f64::MAX);
+                self.slow_until = self.last_decrease + 3000.0;
             } else if loss > 0.02 {
                 self.last_decrease = now_ms(); // not clean enough to try a higher bitrate yet
             }
@@ -165,8 +222,8 @@ impl Flow {
         if n.wrapping_sub(self.last_ack) < 0x8000_0000 {
             self.last_ack = n;
         }
-        self.arrived[(n & 1023) as usize] = true;
         let now = now_ms();
+        self.arrived[(n & 1023) as usize] = true;
         let rtt = now - self.send_times[(n & 1023) as usize];
         if !(0.0..10_000.0).contains(&rtt) {
             return;
@@ -178,13 +235,55 @@ impl Flow {
         }
         self.min_rtt = self.min_rtt.min(rtt);
         self.min_rtt_next = self.min_rtt_next.min(rtt);
-        self.delay = self.delay * 0.9 + (rtt - self.min_rtt) * 0.1;
+        // Frames sent before the last change of bitrate say nothing about the new one: they sat in the old queue.
+        if self.settled_at == f64::MAX && n.wrapping_sub(self.settle_seq) < 0x8000_0000 {
+            self.settled_at = now;
+        }
+        let fresh = self.send_times[(n & 1023) as usize] >= self.settled_at;
+        if fresh {
+            self.delay = self.delay * 0.9 + (rtt - self.min_rtt) * 0.1;
+        }
         if !self.settings.adaptive {
+            return;
+        }
+        // A sudden drop: frames sent since the last change come back over 100 ms late. Stepping down a quarter at a
+        // time took seconds of stuck picture, so go in one step to a little under what is really getting through.
+        // Only frames that waited behind the one before them count: if this one was sent after the last
+        // acknowledgement came, the line stood empty in between and the pause would be taken for slowness.
+        let queued = self.send_times[(n & 1023) as usize] < self.prev_ack_at;
+        self.prev_ack_at = now;
+        if rtt - self.min_rtt > 100.0 {
+            self.sudden = if queued { self.sudden + 1 } else { 1 };
+            if self.sudden == 1 {
+                (self.late_from, self.late_bytes) = (now, 0);
+            } else {
+                self.late_bytes += self.sizes[(n & 1023) as usize] as u64;
+            }
+            let span = now - self.late_from;
+            if self.sudden >= 3 && span >= 60.0 {
+                let carries = self.late_bytes as f64 * 8.0 / span; // kbit/s
+                let to = (carries * 0.85) as u32;
+                (self.sudden, self.slow_until) = (0, now + 3000.0);
+                // Lower only when the line really carries less than is being sent; a queue that is merely still
+                // emptying after an earlier step down is left alone.
+                if to < (self.bitrate as f64 * 0.9) as u32 {
+                    self.set_bitrate(to, ctl);
+                    (self.last_decrease, self.delay) = (now, 20.0);
+                    (self.settle_seq, self.settled_at) = (self.seq, f64::MAX);
+                }
+                return;
+            }
+        } else {
+            self.sudden = 0;
+        }
+        if !fresh {
             return;
         }
         if self.delay > 40.0 && now - self.last_decrease > 700.0 {
             self.set_bitrate((self.bitrate as f64 * 0.75) as u32, ctl);
             self.last_decrease = now;
+            (self.settle_seq, self.settled_at) = (self.seq, f64::MAX);
+            self.slow_until = now + 3000.0;
             self.delay = 20.0;
         } else if self.delay < 12.0 && now - self.last_decrease > 4000.0 && now - self.last_increase > 1000.0 && self.bitrate < self.settings.max_bitrate {
             self.set_bitrate((self.bitrate as f64 * 1.08) as u32 + 100, ctl);
@@ -224,6 +323,7 @@ impl VideoSink for Sink {
         }
         if unacked > (self.fps / 2).max(15) {
             f.dropping = true;
+            f.slow_until = now_ms() + 3000.0;
             f.dropped += 1;
             if f.settings.adaptive {
                 let lower = (f.bitrate as f64 * 0.6) as u32;
@@ -248,6 +348,8 @@ impl VideoSink for Sink {
         buf.extend_from_slice(&capture_ms.to_le_bytes());
         buf.extend_from_slice(data);
         f.send_times[(n & 1023) as usize] = now_ms();
+        f.last_frame = f.send_times[(n & 1023) as usize];
+        f.sizes[(n & 1023) as usize] = data.len() as u32;
         f.arrived[(n & 1023) as usize] = false;
         f.bytes += data.len() as u64;
         f.frames += 1;
@@ -259,6 +361,10 @@ impl VideoSink for Sink {
         } else {
             self.link.media(buf);
         }
+    }
+
+    fn ready(&mut self) -> bool {
+        self.flow.lock().unwrap().ready()
     }
 
     fn log(&mut self, msg: &str) {
@@ -638,7 +744,7 @@ pub async fn run(socket: WebSocket, app: Arc<App>, from: String) {
                 let mut f = flow.lock().unwrap();
                 let enc = if f.frames > 0 { f.encode_us as f64 / f.frames as f64 / 1000.0 } else { 0.0 };
                 let loss = f.check_loss(ctl.as_deref());
-                send_json(&s.out, json!({"t": "stat", "kbps": f.bytes * 8 / 1000, "target": f.bitrate, "fps": f.frames, "loss": (loss * 100.0).round(), "dropped": f.dropped, "encMs": enc, "queueMs": f.delay}));
+                send_json(&s.out, json!({"t": "stat", "kbps": f.bytes * 8 / 1000, "target": f.bitrate, "fps": f.frames, "loss": (loss * 100.0).round(), "dropped": f.dropped, "encMs": enc, "queueMs": f.delay, "slow": now_ms() < f.slow_until}));
                 (f.bytes, f.frames, f.dropped, f.encode_us) = (0, 0, 0, 0);
             }
         })
@@ -746,4 +852,76 @@ pub async fn run(socket: WebSocket, app: Arc<App>, from: String) {
         }
     }
     println!("[{}] client disconnected ({from})", crate::clock());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A connection that carries 20 Mbit/s and suddenly only 2: how long until the stream fits again?
+    #[test]
+    fn sudden_drop() {
+        let settings = Settings { codec: 1, fps: 60, max_bitrate: 20000, adaptive: true, hdr: false, screens_off: false, max_height: 0, start_bitrate: 20000 };
+        let mut f = Flow::new(settings, None);
+        f.need_key = false;
+        let ctl = Ctl { stop: AtomicBool::new(false), idr: AtomicBool::new(false), bitrate_kbps: AtomicU32::new(20000), max_height: AtomicU32::new(100_000) };
+        let start = now_ms();
+        let mut queue: VecDeque<(u32, f64)> = VecDeque::new();       // frames on the line: number, bytes still to carry
+        let mut acks: VecDeque<(f64, u32)> = VecDeque::new();
+        let mut shown = 0;
+        let (mut next_frame, mut last, mut fitted, mut worst, mut skipped, mut sent) = (start, start, 0.0, 0.0f64, 0, 0);
+        loop {
+            std::thread::sleep(Duration::from_millis(1));
+            let now = now_ms();
+            let t = now - start;
+            if t > 6000.0 {
+                break;
+            }
+            let capacity = if t < 1500.0 { 20000.0 } else { 2000.0 };  // kbit/s
+            let mut budget = capacity * 125.0 * (now - last) / 1000.0;  // bytes the line carries in this step
+            last = now;
+            while let Some((n, left)) = queue.front_mut() {
+                if *left > budget {
+                    *left -= budget;
+                    break;
+                }
+                budget -= *left;
+                acks.push_back((now + 20.0, *n));
+                queue.pop_front();
+            }
+            while acks.front().is_some_and(|(at, _)| *at <= now) {
+                let n = acks.pop_front().unwrap().1;
+                let late = now - f.send_times[(n & 1023) as usize];
+                if t > 1500.0 {
+                    worst = worst.max(late);
+                }
+                f.on_ack(n, &ctl);
+            }
+            if now >= next_frame {
+                next_frame += 1000.0 / 60.0;
+                if f.ready() {
+                    let per_second = if f.half_rate { 30.0 } else { 60.0 };
+                    let bytes = f.bitrate as f64 * 125.0 / per_second;
+                    f.seq += 1;
+                    let n = f.seq;
+                    f.send_times[(n & 1023) as usize] = now;
+                    f.last_frame = now;
+                    f.sizes[(n & 1023) as usize] = bytes as u32;
+                    f.arrived[(n & 1023) as usize] = false;
+                    queue.push_back((n, bytes));
+                    sent += 1;
+                } else if t > 1500.0 {
+                    skipped += 1;
+                }
+            }
+            if f.bitrate != shown { shown = f.bitrate; println!("  {t:.0} ms: {shown} kbit/s, delay {:.0}, queue {}", f.delay, queue.len()); }
+            if t > 1500.0 && fitted == 0.0 && f.bitrate <= 2000 {
+                fitted = t - 1500.0;
+            }
+        }
+        println!("fits after {fitted:.0} ms; latest frame {worst:.0} ms; left out {skipped}, sent {sent}; ends at {} kbit/s, half rate {}", f.bitrate, f.half_rate);
+        assert!(fitted > 0.0 && fitted < 1500.0, "took too long to fit the slower connection");
+        assert!(worst < 2000.0, "frames arrived far too late");
+    }
 }

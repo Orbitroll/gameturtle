@@ -45,6 +45,10 @@ pub trait VideoSink: Send {
     /// The picture is `width` x `height`; the game window itself is `window` (bigger when the picture was made smaller).
     fn format(&mut self, width: u32, height: u32, hdr: bool, window: (u32, u32));
     fn frame(&mut self, data: &[u8], key: bool, capture_ms: f64, encode_us: u32);
+    /// Asked before each picture is encoded: false leaves this one out (the connection is behind, or fewer are wanted).
+    fn ready(&mut self) -> bool {
+        true
+    }
     fn log(&mut self, msg: &str);
 }
 
@@ -228,6 +232,9 @@ fn run_once(hwnd: isize, codec: u8, fps: u32, want_hdr: bool, ctl: &Ctl, sink: &
                 continue; // picture unchanged, sent recently, and nobody needs a keyframe
             }
 
+            if !sink.ready() {
+                continue; // not encoded at all, so the next picture still builds on the last one that was sent
+            }
             last_sent = Instant::now();
             encoder.set_bitrate(ctl.bitrate_kbps.load(Ordering::Relaxed));
             let force_key = ctl.idr.swap(false, Ordering::Relaxed);
